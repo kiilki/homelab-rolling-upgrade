@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cluster-upgrader"
+version = "0.1.0"
+description = "Deterministic zero-downtime rolling upgrade orchestrator for Proxmox VE + Ceph + K3s homelab clusters."
+requires-python = ">=3.12"
+dependencies = [
+    "proxmoxer>=2.3.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.2.0",
+    "requests>=2.31.0",
+    "typer>=0.12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+cluster-upgrader = "cluster_upgrader.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

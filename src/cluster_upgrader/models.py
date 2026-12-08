@@ -1,0 +1,370 @@
+"""Pydantic v2 domain models for discovery, preflight gates, and power-state snapshots."""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+_TAG_SPLIT_RE = re.compile(r"[;,\s]+")
+_REQUIRED_CLEAN_PG_FLAGS = frozenset({"active", "clean"})
+_ALLOWED_CLEAN_PG_FLAGS = frozenset({"active", "clean", "scrubbing", "deep"})
+
+
+class GuestType(StrEnum):
+    """Supported Proxmox VE guest types."""
+
+    QEMU = "qemu"
+    LXC = "lxc"
+
+
+class GuestStatus(StrEnum):
+    """Observed Proxmox VE guest power states."""
+
+    RUNNING = "running"
+    STOPPED = "stopped"
+    PAUSED = "paused"
+    UNKNOWN = "unknown"
+
+
+class MigrationDisposition(StrEnum):
+    """Deterministic evacuation strategy for a Proxmox guest during node upgrade."""
+
+    LIVE_MIGRATE = "live_migrate"
+    SHUTDOWN_AND_RESTORE = "shutdown_and_restore"
+    BLOCK_HOST = "block_host"
+    STAY_STOPPED = "stay_stopped"
+
+
+class GateStatus(StrEnum):
+    """Outcome status for an individual preflight safety check."""
+
+    PASS = "pass"
+    FAIL = "fail"
+    WARN = "warn"
+
+
+def parse_proxmox_tags(raw: str | None) -> list[str]:
+    """Normalize Proxmox tag strings into deduplicated lowercase tag lists."""
+    if not raw:
+        return []
+    seen: set[str] = set()
+    tags: list[str] = []
+    for token in _TAG_SPLIT_RE.split(raw.strip()):
+        normalized = token.strip().lower()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            tags.append(normalized)
+    return tags
+
+
+def is_pg_state_clean(state_name: str) -> bool:
+    """Return True if a Ceph PG state is active+clean (scrubbing allowed).
+
+    Any degraded, undersized, recovering, peering, remapped, inconsistent,
+    stale, or backfilling flag returns False.
+    """
+    flags = {part.strip().lower() for part in state_name.split("+") if part.strip()}
+    if not _REQUIRED_CLEAN_PG_FLAGS.issubset(flags):
+        return False
+    if not flags.issubset(_ALLOWED_CLEAN_PG_FLAGS):
+        return False
+    if "deep" in flags and "scrubbing" not in flags:
+        return False
+    return True
+
+
+def classify_guest_disposition(
+    *,
+    guest_type: GuestType,
+    status: GuestStatus,
+    is_template: bool,
+    tags: list[str],
+    has_hostpci: bool,
+    has_usb_passthrough: bool = False,
+) -> MigrationDisposition:
+    """Classify how a guest must be handled before upgrading its host node."""
+    if is_template or status == GuestStatus.STOPPED:
+        return MigrationDisposition.STAY_STOPPED
+
+    tag_set = {tag.lower() for tag in tags}
+    if "critical-pinned" in tag_set:
+        return MigrationDisposition.BLOCK_HOST
+
+    if (
+        has_hostpci
+        or has_usb_passthrough
+        or "no-migrate" in tag_set
+        or guest_type == GuestType.LXC
+    ):
+        return MigrationDisposition.SHUTDOWN_AND_RESTORE
+
+    return MigrationDisposition.LIVE_MIGRATE
+
+
+class ClusterQuorumInfo(BaseModel):
+    """Corosync / Proxmox cluster quorum state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cluster_name: str
+    quorate: bool
+    expected_votes: int = Field(default=0, ge=0)
+    online_nodes: int = Field(default=0, ge=0)
+    total_nodes: int = Field(default=0, ge=0)
+
+
+class NodeInfo(BaseModel):
+    """Discovered Proxmox VE cluster node metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    status: str
+    cpu_usage: float = Field(default=0.0, ge=0.0)
+    maxcpu: int = Field(default=0, ge=0)
+    mem_used: int = Field(default=0, ge=0)
+    maxmem: int = Field(default=0, ge=0)
+    uptime: int = Field(default=0, ge=0)
+    pve_version: str | None = None
+
+    @property
+    def is_online(self) -> bool:
+        """Return True when the node reports online status."""
+        return self.status.lower() == "online"
+
+
+class GuestInfo(BaseModel):
+    """Discovered QEMU VM or LXC container with migration classification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    vmid: int = Field(..., ge=1)
+    name: str
+    guest_type: GuestType
+    node: str
+    status: GuestStatus
+    is_template: bool = False
+    tags: list[str] = Field(default_factory=list)
+    hostpci_devices: dict[str, str] = Field(default_factory=dict)
+    has_hostpci: bool = False
+    usb_devices: dict[str, str] = Field(default_factory=dict)
+    has_usb_passthrough: bool = False
+    disposition: MigrationDisposition
+
+    @model_validator(mode="after")
+    def _sync_passthrough_flags(self) -> GuestInfo:
+        self.has_hostpci = bool(self.hostpci_devices) or self.has_hostpci
+        self.has_usb_passthrough = bool(self.usb_devices) or self.has_usb_passthrough
+        return self
+
+
+class PgStateCount(BaseModel):
+    """Count of Ceph placement groups in a specific PG state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    state_name: str
+    count: int = Field(..., ge=0)
+    is_clean: bool
+
+
+class CephHealthInfo(BaseModel):
+    """Parsed Ceph health and PG cleanliness summary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    checks: dict[str, str] = Field(default_factory=dict)
+    num_pgs: int = Field(default=0, ge=0)
+    pgs_by_state: list[PgStateCount] = Field(default_factory=list)
+    clean_pgs: int = Field(default=0, ge=0)
+    unclean_pgs: int = Field(default=0, ge=0)
+    all_pgs_active_clean: bool = False
+    is_healthy: bool = False
+    source_node: str | None = None
+    error: str | None = None
+
+
+class BackupTaskInfo(BaseModel):
+    """Active or observed Proxmox backup task (vzdump)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    upid: str
+    node: str
+    task_type: str
+    user: str = ""
+    starttime: int | None = None
+    vmid: str | None = None
+    status: str | None = None
+    active: bool
+
+
+class GuestPowerRecord(BaseModel):
+    """Snapshot record of a single guest's pre-upgrade power state and home node."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    vmid: int = Field(..., ge=1)
+    name: str
+    guest_type: GuestType
+    home_node: str
+    initial_status: GuestStatus
+    is_template: bool = False
+    has_hostpci: bool = False
+    has_usb_passthrough: bool = False
+    tags: list[str] = Field(default_factory=list)
+    disposition: MigrationDisposition
+
+
+class PreUpgradePowerSnapshot(BaseModel):
+    """Persisted run-state snapshot preserving pre-upgrade guest power states.
+
+    Used to guarantee Invariant 5: after host recovery, start ONLY guests that
+    were ``running`` beforehand and never start guests that were ``stopped``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    snapshot_id: str = Field(default_factory=lambda: uuid4().hex)
+    captured_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    cluster_name: str
+    guests: list[GuestPowerRecord] = Field(default_factory=list)
+
+    @classmethod
+    def from_guests(
+        cls,
+        *,
+        cluster_name: str,
+        guests: list[GuestInfo],
+        captured_at: datetime | None = None,
+    ) -> PreUpgradePowerSnapshot:
+        """Build a power-state snapshot from discovered guest inventory."""
+        records = [
+            GuestPowerRecord(
+                vmid=guest.vmid,
+                name=guest.name,
+                guest_type=guest.guest_type,
+                home_node=guest.node,
+                initial_status=guest.status,
+                is_template=guest.is_template,
+                has_hostpci=guest.has_hostpci,
+                has_usb_passthrough=guest.has_usb_passthrough,
+                tags=list(guest.tags),
+                disposition=guest.disposition,
+            )
+            for guest in sorted(guests, key=lambda g: (g.node, g.vmid))
+        ]
+        return cls(
+            cluster_name=cluster_name,
+            captured_at=captured_at or datetime.now(UTC),
+            guests=records,
+        )
+
+    def guests_on_node(self, node: str) -> list[GuestPowerRecord]:
+        """Return all snapshotted guests whose home node matches ``node``."""
+        return [guest for guest in self.guests if guest.home_node == node]
+
+    def guests_to_restart_on_node(self, node: str) -> list[GuestPowerRecord]:
+        """Return ONLY non-template guests on ``node`` that were running beforehand."""
+        return [
+            guest
+            for guest in self.guests
+            if guest.home_node == node
+            and not guest.is_template
+            and guest.initial_status == GuestStatus.RUNNING
+        ]
+
+    def save(self, path: Path) -> None:
+        """Atomically persist the snapshot to ``path`` as formatted JSON."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.model_dump_json(indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(payload)
+            os.replace(tmp_name, path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    @classmethod
+    def load(cls, path: Path) -> PreUpgradePowerSnapshot:
+        """Load and validate a persisted snapshot from ``path``."""
+        return cls.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+class ClusterDiscoveryReport(BaseModel):
+    """Top-level JSON output for ``cluster-upgrader discover --json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    quorum: ClusterQuorumInfo
+    nodes: list[NodeInfo]
+    guests: list[GuestInfo]
+    ceph: CephHealthInfo
+    active_backups: list[BackupTaskInfo]
+    power_snapshot: PreUpgradePowerSnapshot
+
+
+class PreflightCheckResult(BaseModel):
+    """Result of an individual safety gate evaluated during preflight."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    status: GateStatus
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class NodeUpgradeEligibility(BaseModel):
+    """Per-node upgrade readiness and guest evacuation classification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    node: str
+    online: bool
+    eligible: bool
+    blocked_reasons: list[str] = Field(default_factory=list)
+    live_migrate_vmids: list[int] = Field(default_factory=list)
+    shutdown_and_restore_vmids: list[int] = Field(default_factory=list)
+    stay_stopped_vmids: list[int] = Field(default_factory=list)
+    critical_pinned_running_vmids: list[int] = Field(default_factory=list)
+
+
+class PreflightReport(BaseModel):
+    """Top-level JSON output for ``cluster-upgrader preflight --json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    passed: bool
+    target_node: str | None = None
+    checks: list[PreflightCheckResult]
+    node_eligibility: list[NodeUpgradeEligibility]
+    power_snapshot: PreUpgradePowerSnapshot
+
+
+class CliErrorReport(BaseModel):
+    """Structured error output emitted when ``--json`` is enabled and a fatal error occurs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    error_type: str
+    message: str
