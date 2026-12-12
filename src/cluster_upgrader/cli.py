@@ -95,7 +95,8 @@ def _render_discovery_text(report: ClusterDiscoveryReport) -> str:
     for node in report.nodes:
         ver = f", pve={node.pve_version}" if node.pve_version else ""
         ip = f", ip={node.ip}" if node.ip else ""
-        lines.append(f"  - {node.name}: {node.status}{ip}{ver}")
+        cpu = f", cpu={node.cpu_vendor}" if node.cpu_vendor else ""
+        lines.append(f"  - {node.name}: {node.status}{ip}{cpu}{ver}")
     lines.append(f"Guests ({len(report.guests)}):")
     for guest in report.guests:
         pci = f", hostpci={list(guest.hostpci_devices.keys())}" if guest.has_hostpci else ""

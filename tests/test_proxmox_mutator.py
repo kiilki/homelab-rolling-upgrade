@@ -5,7 +5,13 @@ from __future__ import annotations
 import pytest
 
 from cluster_upgrader.config import ProxmoxSettings
-from cluster_upgrader.models import GuestStatus, GuestType, NodeInfo
+from cluster_upgrader.models import (
+    GuestInfo,
+    GuestStatus,
+    GuestType,
+    MigrationDisposition,
+    NodeInfo,
+)
 from cluster_upgrader.proxmox_client import ReadOnlyProxmoxClient
 from cluster_upgrader.proxmox_mutator import (
     ProxmoxMutationError,
@@ -46,6 +52,35 @@ def test_select_migration_target_raises_when_no_online_peer() -> None:
     ]
     with pytest.raises(ProxmoxMutationError, match="No eligible online peer"):
         select_migration_target("pve1", nodes)
+
+
+def test_select_migration_target_enforces_cpu_vendor_for_host_cpu_guests() -> None:
+    nodes = [
+        NodeInfo(name="pve02", status="online", mem_used=9_000, maxmem=32_000, cpu_vendor="amd"),
+        # pve-storage has the most free RAM, but is Intel!
+        NodeInfo(name="pve-storage", status="online", mem_used=6_000, maxmem=32_000, cpu_vendor="intel"),
+        # pve4 is AMD with 18_000 free
+        NodeInfo(name="pve4", status="online", mem_used=14_000, maxmem=32_000, cpu_vendor="amd"),
+        # pve1 is AMD with 7_000 free
+        NodeInfo(name="pve1", status="online", mem_used=25_000, maxmem=32_000, cpu_vendor="amd"),
+    ]
+    host_cpu_guest = GuestInfo(
+        vmid=110,
+        name="k8s-node-2",
+        guest_type=GuestType.QEMU,
+        node="pve02",
+        status=GuestStatus.RUNNING,
+        cpu_type="host",
+        disposition=MigrationDisposition.LIVE_MIGRATE,
+    )
+
+    chosen = select_migration_target("pve02", nodes, guest=host_cpu_guest)
+    assert chosen.name == "pve4"
+
+    # If only Intel peers exist, fail cleanly before migrating an AMD host-CPU VM
+    intel_only_peers = [nodes[0], nodes[1]]
+    with pytest.raises(ProxmoxMutationError, match="No CPU-compatible"):
+        select_migration_target("pve02", intel_only_peers, guest=host_cpu_guest)
 
 
 def test_mutator_dry_run_issues_zero_writes_against_readonly_mock(
@@ -103,7 +138,7 @@ def test_mutator_raises_on_failed_task_exitstatus() -> None:
     read_client = ReadOnlyProxmoxClient(api=api)
     mutator = ProxmoxMutator(read_client=read_client, sleep_fn=lambda _: None)
 
-    with pytest.raises(ProxmoxMutationError, match="migration aborted"):
+    with pytest.raises(ProxmoxMutationError, match="Task log:.*migration aborted"):
         mutator.migrate_qemu_guest("pve1", 101, "pve02", dry_run=False)
 
 

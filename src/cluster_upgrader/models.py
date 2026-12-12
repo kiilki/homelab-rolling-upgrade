@@ -65,6 +65,22 @@ def parse_proxmox_tags(raw: str | None) -> list[str]:
     return tags
 
 
+def infer_cpu_vendor(cpu_model: str | None, cpu_flags: str | None = None) -> str | None:
+    """Infer normalized CPU vendor ('amd' or 'intel') from Proxmox cpuinfo metadata."""
+    model_lower = (cpu_model or "").lower()
+    if "amd" in model_lower or "authenticamd" in model_lower:
+        return "amd"
+    if "intel" in model_lower or "genuineintel" in model_lower:
+        return "intel"
+
+    flags = {flag.strip().lower() for flag in (cpu_flags or "").split() if flag.strip()}
+    if "svm" in flags:
+        return "amd"
+    if "vmx" in flags:
+        return "intel"
+    return None
+
+
 def is_pg_state_clean(state_name: str) -> bool:
     """Return True if a Ceph PG state is active+clean (scrubbing allowed).
 
@@ -135,6 +151,8 @@ class NodeInfo(BaseModel):
     maxmem: int = Field(default=0, ge=0)
     uptime: int = Field(default=0, ge=0)
     pve_version: str | None = None
+    cpu_model: str | None = None
+    cpu_vendor: str | None = None
 
     @property
     def is_online(self) -> bool:
@@ -163,7 +181,16 @@ class GuestInfo(BaseModel):
     has_hostpci: bool = False
     usb_devices: dict[str, str] = Field(default_factory=dict)
     has_usb_passthrough: bool = False
+    cpu_type: str | None = None
     disposition: MigrationDisposition
+
+    @property
+    def uses_host_cpu(self) -> bool:
+        """Return True if this QEMU guest is configured with ``cpu: host``."""
+        if not self.cpu_type:
+            return False
+        base_cpu = self.cpu_type.strip().lower().split(",", 1)[0]
+        return base_cpu == "host"
 
     @model_validator(mode="after")
     def _sync_passthrough_flags(self) -> GuestInfo:

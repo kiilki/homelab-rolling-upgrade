@@ -397,6 +397,7 @@ class RollingUpgradeOrchestrator:
                     peer = select_migration_target(
                         target_node,
                         discovery.nodes,
+                        guest=guest,
                         reserved_mem_by_node=reserved_mem,
                     )
                     upid = self._mutator.migrate_qemu_guest(

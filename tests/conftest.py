@@ -174,6 +174,12 @@ class WritableMockProxmoxAPI(MockProxmoxAPI):
                     self._routes[f"/nodes/{target_node}/qemu/{vmid}/config"] = self._routes[
                         old_cfg_route
                     ]
+            else:
+                self._routes[f"/nodes/{source_node}/tasks/{upid}/log"] = [
+                    {"n": 1, "t": f"starting migration of VM {vmid} to node '{target_node}'"},
+                    {"n": 2, "t": f"ERROR: {exitstatus}"},
+                    {"n": 3, "t": "TASK ERROR: migration problems"},
+                ]
             return upid
 
         # POST /nodes/{node}/{qemu|lxc}/{vmid}/status/shutdown
@@ -264,6 +270,7 @@ def _build_base_routes(
     ceph_by_node: dict[str, RouteValue] | None = None,
     tasks: list[dict[str, Any]] | None = None,
     pve_version: str = "9.2.31",
+    node_cpuinfo: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, RouteValue]:
     node_list = (
         nodes
@@ -463,6 +470,15 @@ def _build_base_routes(
     for item in node_list:
         node_name = item["node"]
         routes[f"/nodes/{node_name}/version"] = {"version": pve_version, "release": "9.2"}
+        cpuinfo = (
+            node_cpuinfo[node_name]
+            if node_cpuinfo and node_name in node_cpuinfo
+            else {
+                "model": "AMD Ryzen 5 PRO 1500 Quad-Core Processor",
+                "flags": "fpu vme de pse tsc msr pae mce cx8 svm",
+            }
+        )
+        routes[f"/nodes/{node_name}/status"] = {"cpuinfo": cpuinfo}
         if ceph_by_node and node_name in ceph_by_node:
             routes[f"/nodes/{node_name}/ceph/status"] = ceph_by_node[node_name]
         else:

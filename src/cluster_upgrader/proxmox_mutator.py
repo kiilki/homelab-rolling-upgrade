@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from cluster_upgrader.models import GuestStatus, GuestType, NodeInfo, TaskStatusInfo
+from cluster_upgrader.models import GuestInfo, GuestStatus, GuestType, NodeInfo, TaskStatusInfo
 from cluster_upgrader.proxmox_client import ProxmoxClientError, ReadOnlyProxmoxClient
 
 
@@ -23,12 +23,15 @@ def select_migration_target(
     source_node: str,
     nodes: list[NodeInfo],
     *,
+    guest: GuestInfo | None = None,
     reserved_mem_by_node: dict[str, int] | None = None,
     excluded_nodes: set[str] | None = None,
 ) -> NodeInfo:
-    """Select the healthiest online peer node with the most available RAM."""
+    """Select the healthiest CPU-compatible online peer node with the most free RAM."""
     reserved = reserved_mem_by_node or {}
     excluded = excluded_nodes or set()
+    source_info = next((n for n in nodes if n.name == source_node), None)
+
     candidates = [
         node
         for node in nodes
@@ -38,6 +41,21 @@ def select_migration_target(
         raise ProxmoxMutationError(
             f"No eligible online peer nodes available to receive migrations from '{source_node}'."
         )
+
+    source_vendor = source_info.cpu_vendor if source_info is not None else None
+    if guest is not None and guest.uses_host_cpu and source_vendor is not None:
+        compatible = [node for node in candidates if node.cpu_vendor == source_vendor]
+        if not compatible:
+            raise ProxmoxMutationError(
+                f"No CPU-compatible ({source_vendor}) online peer node available to "
+                f"live-migrate host-CPU guest {guest.guest_type.value}/{guest.vmid} "
+                f"({guest.name}) from '{source_node}'."
+            )
+        candidates = compatible
+    elif source_vendor is not None:
+        same_vendor = [node for node in candidates if node.cpu_vendor == source_vendor]
+        if same_vendor:
+            candidates = same_vendor
 
     return max(
         candidates,
@@ -85,8 +103,11 @@ class ProxmoxMutator:
             if status.is_complete:
                 if status.succeeded:
                     return status
+                log_excerpt = self._get_failed_task_log_excerpt(node, upid)
+                suffix = f" | Task log: {log_excerpt}" if log_excerpt else ""
                 raise ProxmoxMutationError(
-                    f"Proxmox task {upid} on {node} failed with exitstatus={status.exitstatus!r}"
+                    f"Proxmox task {upid} on {node} failed with "
+                    f"exitstatus={status.exitstatus!r}{suffix}"
                 )
 
             if self._monotonic() >= deadline:
@@ -94,6 +115,18 @@ class ProxmoxMutator:
                     f"Timed out after {timeout_seconds}s waiting for Proxmox task {upid} on {node}"
                 )
             self._sleep(poll_interval)
+
+    def _get_failed_task_log_excerpt(self, node: str, upid: str) -> str:
+        """Best-effort fetch of trailing/error lines from a failed Proxmox task log."""
+        try:
+            lines = self._read_client.get_task_log(node, upid, limit=50)
+        except ProxmoxClientError:
+            return ""
+        if not lines:
+            return ""
+        error_lines = [line for line in lines if "ERROR" in line.upper()]
+        excerpt = error_lines[-5:] if error_lines else lines[-5:]
+        return " ; ".join(excerpt)
 
     def wait_for_guest_status(
         self,
@@ -125,6 +158,18 @@ class ProxmoxMutator:
                     f"(last observed: '{current.value}')."
                 )
             self._sleep(poll_interval)
+
+    def _get_failed_task_log_excerpt(self, node: str, upid: str) -> str:
+        """Best-effort fetch of trailing/error lines from a failed Proxmox task log."""
+        try:
+            lines = self._read_client.get_task_log(node, upid, limit=50)
+        except ProxmoxClientError:
+            return ""
+        if not lines:
+            return ""
+        error_lines = [line for line in lines if "ERROR" in line.upper()]
+        excerpt = error_lines[-5:] if error_lines else lines[-5:]
+        return " ; ".join(excerpt)
 
     def set_ceph_noout(self, enabled: bool, *, dry_run: bool = True) -> dict[str, Any]:
         """Set or unset Ceph ``noout`` flag via PUT /cluster/ceph/flags/noout."""

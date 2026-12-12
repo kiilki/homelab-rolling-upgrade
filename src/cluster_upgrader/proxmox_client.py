@@ -22,6 +22,7 @@ from cluster_upgrader.models import (
     PreUpgradePowerSnapshot,
     TaskStatusInfo,
     classify_guest_disposition,
+    infer_cpu_vendor,
     is_pg_state_clean,
     parse_proxmox_tags,
 )
@@ -202,6 +203,23 @@ class ReadOnlyProxmoxClient:
                 return str(version)
         return None
 
+    def _get_node_cpu_info(self, node_name: str) -> tuple[str | None, str | None]:
+        """Best-effort GET /nodes/{node}/status lookup for CPU model and vendor."""
+        try:
+            payload = self._get(self._api.nodes(node_name).status)
+        except ProxmoxClientError:
+            return None, None
+        if not isinstance(payload, dict):
+            return None, None
+        cpuinfo = payload.get("cpuinfo")
+        if not isinstance(cpuinfo, dict):
+            return None, None
+        raw_model = cpuinfo.get("model")
+        raw_flags = cpuinfo.get("flags")
+        cpu_model = str(raw_model).strip() if raw_model else None
+        cpu_flags = str(raw_flags) if raw_flags else None
+        return cpu_model, infer_cpu_vendor(cpu_model, cpu_flags)
+
     def get_nodes(self, *, node_ips: dict[str, str] | None = None) -> list[NodeInfo]:
         """Discover all Proxmox VE nodes via GET /nodes (enriched with IPs from /cluster/status)."""
         resolved_ips = node_ips
@@ -221,7 +239,9 @@ class ReadOnlyProxmoxClient:
                 continue
             name = str(item["node"])
             status = str(item.get("status", "unknown"))
-            pve_version = self._get_node_pve_version(name) if status.lower() == "online" else None
+            is_online = status.lower() == "online"
+            pve_version = self._get_node_pve_version(name) if is_online else None
+            cpu_model, cpu_vendor = self._get_node_cpu_info(name) if is_online else (None, None)
             nodes.append(
                 NodeInfo(
                     name=name,
@@ -233,6 +253,8 @@ class ReadOnlyProxmoxClient:
                     maxmem=int(item.get("maxmem", 0) or 0),
                     uptime=int(item.get("uptime", 0) or 0),
                     pve_version=pve_version,
+                    cpu_model=cpu_model,
+                    cpu_vendor=cpu_vendor,
                 )
             )
         return sorted(nodes, key=lambda n: n.name)
@@ -328,6 +350,9 @@ class ReadOnlyProxmoxClient:
                 has_usb_passthrough=has_usb_passthrough,
             )
 
+            raw_cpu = config.get("cpu")
+            cpu_type = str(raw_cpu).strip() if raw_cpu not in (None, "") else None
+
             guests.append(
                 GuestInfo(
                     vmid=vmid,
@@ -341,6 +366,7 @@ class ReadOnlyProxmoxClient:
                     has_hostpci=has_hostpci,
                     usb_devices=usb_devices,
                     has_usb_passthrough=has_usb_passthrough,
+                    cpu_type=cpu_type,
                     disposition=disposition,
                 )
             )
@@ -471,6 +497,19 @@ class ReadOnlyProxmoxClient:
             ),
             task_type=(str(payload["type"]) if payload.get("type") not in (None, "") else None),
         )
+
+    def get_task_log(self, node: str, upid: str, *, limit: int = 50) -> list[str]:
+        """Read task log lines via GET /nodes/{node}/tasks/{upid}/log."""
+        payload = self._get(self._api.nodes(node).tasks(upid).log, limit=limit)
+        if not isinstance(payload, list):
+            return []
+        lines: list[str] = []
+        for entry in payload:
+            if isinstance(entry, dict) and entry.get("t"):
+                text = str(entry["t"]).strip()
+                if text:
+                    lines.append(text)
+        return lines
 
     def get_active_backups(self) -> list[BackupTaskInfo]:
         """Detect currently running vzdump backup tasks via GET /cluster/tasks."""

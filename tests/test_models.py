@@ -14,6 +14,7 @@ from cluster_upgrader.models import (
     MigrationDisposition,
     PreUpgradePowerSnapshot,
     classify_guest_disposition,
+    infer_cpu_vendor,
     is_pg_state_clean,
     parse_proxmox_tags,
 )
@@ -252,3 +253,17 @@ def test_upgrader_settings_reads_snapshot_dir_from_env_file(tmp_path: Path) -> N
 
     settings = UpgraderSettings.from_env_file(env_file=env_path)
     assert settings.snapshot_dir == custom_dir
+
+
+@pytest.mark.parametrize(
+    ("model", "flags", "expected"),
+    [
+        ("AMD Ryzen 5 PRO 1500 Quad-Core Processor", None, "amd"),
+        ("Intel(R) Core(TM) i7-2600K CPU @ 3.40GHz", None, "intel"),
+        ("Unknown Custom CPU", "fpu pae svm avx2", "amd"),
+        ("Unknown Custom CPU", "fpu pae vmx avx2", "intel"),
+        (None, None, None),
+    ],
+)
+def test_infer_cpu_vendor(model: str | None, flags: str | None, expected: str | None) -> None:
+    assert infer_cpu_vendor(model, flags) == expected
