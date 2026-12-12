@@ -86,23 +86,26 @@ Generate a dedicated SSH key on the external Linux device (without a passphrase 
 ```bash
 ssh-keygen -t ed25519 -f ~/.ssh/cluster_upgrader_ed25519 -N "" -C "cluster-upgrader"
 chmod 600 ~/.ssh/cluster_upgrader_ed25519
+cat ~/.ssh/cluster_upgrader_ed25519.pub
 ```
 
-Copy the public key to every Proxmox VE node:
+Because Proxmox/Debian typically keeps `PermitRootLogin prohibit-password` (blocking password-based `ssh-copy-id`), authorize the key through the **Proxmox Web UI → any single node → Shell** instead. On a Proxmox VE cluster, `/root/.ssh/authorized_keys` is symlinked to `/etc/pve/priv/authorized_keys` (`pmxcfs`), so adding the key **once** automatically replicates it to every cluster node:
 
 ```bash
-for host in <pve-node-1-ip> <pve-node-2-ip> <pve-node-3-ip> <pve-node-4-ip> <pve-node-5-ip>; do
-  ssh-copy-id -i ~/.ssh/cluster_upgrader_ed25519.pub root@"$host"
-done
+# Run once in the Proxmox Web UI Shell on any single cluster node:
+ls -l /root/.ssh/authorized_keys   # should symlink to /etc/pve/priv/authorized_keys
+echo '<paste-entire-ssh-ed25519-pub-line-here>' >> /etc/pve/priv/authorized_keys
 ```
 
-Verify non-interactive SSH connectivity (also populates `~/.ssh/known_hosts`):
+Back on the external Linux device, verify non-interactive SSH connectivity across all nodes (this also populates `~/.ssh/known_hosts`):
 
 ```bash
 for host in <pve-node-1-ip> <pve-node-2-ip> <pve-node-3-ip> <pve-node-4-ip> <pve-node-5-ip>; do
   ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -i ~/.ssh/cluster_upgrader_ed25519 root@"$host" "hostname && uname -r"
 done
 ```
+
+> **Troubleshooting:** If a node rejects the key, confirm in `/etc/ssh/sshd_config` on that node that `PubkeyAuthentication yes` and `PermitRootLogin prohibit-password` (not `no`) are set.
 
 ### 5. Set Up K3s `kubeconfig`
 
