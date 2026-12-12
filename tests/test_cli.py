@@ -184,7 +184,14 @@ def test_cli_discover_human_readable_output(
         json.loads(result.stdout)
 
 
-def _make_mock_orchestrator(tmp_path: Path, *, ceph_status: dict | None = None) -> RollingUpgradeOrchestrator:
+def _make_mock_orchestrator(
+    tmp_path: Path,
+    *,
+    ceph_status: dict | None = None,
+    verbose: bool = False,
+) -> RollingUpgradeOrchestrator:
+    import typer
+
     api = build_writable_mock_proxmox_api(ceph_status=ceph_status)
     read_client = ReadOnlyProxmoxClient(api=api)
     return RollingUpgradeOrchestrator(
@@ -197,6 +204,7 @@ def _make_mock_orchestrator(tmp_path: Path, *, ceph_status: dict | None = None) 
         k3s_client=K3sClient(runner=FakeK3sRunner(), sleep_fn=lambda _: None),
         snapshot_dir=tmp_path / "snapshots",
         sleep_fn=lambda _: None,
+        progress_callback=(lambda msg: typer.echo(msg, err=True)) if verbose else None,
     )
 
 
@@ -278,3 +286,27 @@ def test_cli_upgrade_cluster_dry_run_order_json(
     assert report.status == UpgradeStatus.DRY_RUN
     assert report.planned_order == ["pve02", "pve1"]
     assert [r.node for r in report.node_reports] == ["pve02", "pve1"]
+
+
+def test_cli_upgrade_node_verbose_streams_to_stderr_and_keeps_json_stdout_clean(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "build_orchestrator",
+        lambda **kwargs: _make_mock_orchestrator(tmp_path, verbose=bool(kwargs.get("verbose"))),
+    )
+
+    result = runner.invoke(
+        cli.app,
+        ["upgrade-node", "--node", "pve-calc", "--no-dry-run", "--json", "--verbose"],
+    )
+
+    assert result.exit_code == 0, result.output
+    # stdout remains 100% pure JSON for n8n/Ollama
+    report = NodeUpgradeReport.model_validate_json(result.stdout)
+    assert report.status == UpgradeStatus.SUCCEEDED
+    # stderr receives live progress lines
+    assert "[pve-calc] Starting node upgrade (EXECUTE)..." in result.stderr
+    assert "Running non-interactive apt-get dist-upgrade" in result.stderr

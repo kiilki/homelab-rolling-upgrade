@@ -57,6 +57,7 @@ class RollingUpgradeOrchestrator:
         poll_interval: float = 5.0,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
+        progress_callback: Callable[[str], None] | None = None,
     ) -> None:
         self._read_client = read_client
         self._mutator = mutator
@@ -68,6 +69,12 @@ class RollingUpgradeOrchestrator:
         self._poll_interval = poll_interval
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
+        self._progress_callback = progress_callback
+
+    def _emit_progress(self, message: str) -> None:
+        if self._progress_callback is not None:
+            stamp = datetime.now(UTC).strftime("%H:%M:%SZ")
+            self._progress_callback(f"[{stamp}] {message}")
 
     def _wait_for_proxmox_node_online(self, node_name: str) -> None:
         """Poll Proxmox API until ``node_name`` is online and cluster is quorate."""
@@ -201,6 +208,7 @@ class RollingUpgradeOrchestrator:
                     details=details or {},
                 )
             )
+            self._emit_progress(f"[{target_node}] [{status.value.upper()}] {step_name}: {message}")
 
         def fail_and_halt(exc: Exception) -> NodeUpgradeReport:
             record_step(
@@ -240,7 +248,11 @@ class RollingUpgradeOrchestrator:
             )
 
         try:
+            mode_label = "DRY-RUN" if dry_run else "EXECUTE"
+            self._emit_progress(f"[{target_node}] Starting node upgrade ({mode_label})...")
+
             # 1. Live Discovery & Preflight Gates (Invariants 2, 3, 4)
+            self._emit_progress(f"[{target_node}] Running preflight safety gates...")
             step_start = datetime.now(UTC)
             discovery = self._read_client.discover_cluster()
             preflight = evaluate_preflight(discovery, target_node=target_node)
@@ -311,6 +323,9 @@ class RollingUpgradeOrchestrator:
             current_step = "inspect_host_upgrade"
             step_start = datetime.now(UTC)
             ssh_host = self._ssh.resolve_ssh_host(node_info)
+            self._emit_progress(
+                f"[{target_node}] Inspecting OS/PVE packages via SSH ({ssh_host})..."
+            )
             upgrade_plan = self._ssh.inspect_host_upgrade_plan(
                 target_node,
                 ssh_host,
@@ -391,6 +406,7 @@ class RollingUpgradeOrchestrator:
                     k3s_name: str | None = None
                     if matched_k3s is not None and self._k3s is not None:
                         k3s_name = matched_k3s.name
+                        self._emit_progress(f"[{target_node}] Draining K3s node '{k3s_name}'...")
                         self._k3s.drain_node(k3s_name, dry_run=dry_run)
                         cordoned_k3s_nodes.append(k3s_name)
 
@@ -399,6 +415,9 @@ class RollingUpgradeOrchestrator:
                         discovery.nodes,
                         guest=guest,
                         reserved_mem_by_node=reserved_mem,
+                    )
+                    self._emit_progress(
+                        f"[{target_node}] Live-migrating qemu/{guest.vmid} ({guest.name}) -> {peer.name}..."
                     )
                     upid = self._mutator.migrate_qemu_guest(
                         target_node,
@@ -459,6 +478,9 @@ class RollingUpgradeOrchestrator:
                         self._k3s.drain_node(matched_k3s.name, dry_run=dry_run)
                         cordoned_k3s_nodes.append(matched_k3s.name)
 
+                    self._emit_progress(
+                        f"[{target_node}] Shutting down {guest.guest_type.value}/{guest.vmid} ({guest.name})..."
+                    )
                     upid = self._mutator.shutdown_guest(
                         target_node,
                         guest.guest_type,
@@ -496,6 +518,10 @@ class RollingUpgradeOrchestrator:
             current_step = "os_dist_upgrade"
             step_start = datetime.now(UTC)
             if upgrade_plan.upgradable_packages:
+                self._emit_progress(
+                    f"[{target_node}] Running non-interactive apt-get dist-upgrade "
+                    f"({len(upgrade_plan.upgradable_packages)} package(s))..."
+                )
                 upgrade_result = self._ssh.run_dist_upgrade(ssh_host, dry_run=dry_run)
                 record_step(
                     current_step,
@@ -530,6 +556,7 @@ class RollingUpgradeOrchestrator:
                 if not dry_run:
                     previous_boot_id = self._ssh.get_boot_id(ssh_host)
 
+                self._emit_progress(f"[{target_node}] Setting Ceph noout and rebooting host...")
                 self._mutator.set_ceph_noout(True, dry_run=dry_run)
                 if not dry_run:
                     ceph_noout_active = True
@@ -544,14 +571,21 @@ class RollingUpgradeOrchestrator:
                 new_boot_id: str | None = None
                 if not dry_run:
                     assert previous_boot_id is not None
+                    self._emit_progress(
+                        f"[{target_node}] Waiting for host to reboot and recover over SSH ({ssh_host})..."
+                    )
                     new_boot_id = self._ssh.wait_for_reboot_recovery(
                         ssh_host,
                         previous_boot_id,
                         timeout_seconds=self._post_reboot_node_timeout,
                         poll_interval=self._poll_interval,
                     )
+                    self._emit_progress(
+                        f"[{target_node}] SSH recovered (new boot_id={new_boot_id}); waiting for Proxmox node online..."
+                    )
                     self._wait_for_proxmox_node_online(target_node)
 
+                self._emit_progress(f"[{target_node}] Unsetting Ceph noout...")
                 self._mutator.set_ceph_noout(False, dry_run=dry_run)
                 ceph_noout_active = False
 
@@ -591,6 +625,9 @@ class RollingUpgradeOrchestrator:
                     started_at=step_start,
                 )
             else:
+                self._emit_progress(
+                    f"[{target_node}] Waiting for post-recovery Ceph HEALTH_OK + 100% active+clean..."
+                )
                 ceph_summary = self._wait_for_ceph_healthy()
                 record_step(
                     current_step,
@@ -619,6 +656,9 @@ class RollingUpgradeOrchestrator:
             if to_restart:
                 started_details: list[dict[str, Any]] = []
                 for guest in to_restart:
+                    self._emit_progress(
+                        f"[{target_node}] Starting pre-running {guest.guest_type.value}/{guest.vmid} ({guest.name})..."
+                    )
                     upid = self._mutator.start_guest(
                         target_node,
                         guest.guest_type,
@@ -664,6 +704,10 @@ class RollingUpgradeOrchestrator:
 
             if rebalance_back and migrated_guests:
                 for migrated in migrated_guests:
+                    self._emit_progress(
+                        f"[{target_node}] Rebalancing qemu/{migrated.vmid} ({migrated.name}) "
+                        f"{migrated.current_node} -> {migrated.home_node}..."
+                    )
                     self._mutator.migrate_qemu_guest(
                         migrated.current_node,
                         migrated.vmid,
@@ -678,10 +722,12 @@ class RollingUpgradeOrchestrator:
             if cordoned_k3s_nodes and self._k3s is not None:
                 for k3s_name in list(cordoned_k3s_nodes):
                     if not dry_run:
+                        self._emit_progress(f"[{target_node}] Waiting for K3s node '{k3s_name}' Ready...")
                         self._k3s.wait_node_ready(
                             k3s_name,
                             poll_interval=self._poll_interval,
                         )
+                    self._emit_progress(f"[{target_node}] Uncordoning K3s node '{k3s_name}'...")
                     self._k3s.uncordon_node(k3s_name, dry_run=dry_run)
                     cordoned_k3s_nodes.remove(k3s_name)
                     uncordoned_nodes.append(k3s_name)
@@ -768,7 +814,11 @@ class RollingUpgradeOrchestrator:
             planned_order = [name for name in discovered_names if name not in skip_set]
 
         node_reports: list[NodeUpgradeReport] = []
-        for node_name in planned_order:
+        total_nodes = len(planned_order)
+        for index, node_name in enumerate(planned_order, start=1):
+            self._emit_progress(
+                f"[cluster] Node {index}/{total_nodes}: evaluating '{node_name}'..."
+            )
             # Check if this node should be skipped cleanly due to a running critical-pinned guest
             # (Invariant 4) while cluster-wide gates (quorum, Ceph, active backups) are passing.
             node_discovery = self._read_client.discover_cluster()

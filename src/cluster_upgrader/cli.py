@@ -46,6 +46,7 @@ def build_orchestrator(
     *,
     env_file: Path | None = None,
     snapshot_dir: Path | None = None,
+    verbose: bool = False,
 ) -> RollingUpgradeOrchestrator:
     """Assemble the Phase 2 rolling upgrade orchestrator from environment settings."""
     read_client = build_proxmox_client(env_file=env_file)
@@ -57,12 +58,14 @@ def build_orchestrator(
         if snapshot_dir is not None
         else UpgraderSettings.from_env_file(env_file=env_file).snapshot_dir
     )
+    progress_callback = (lambda msg: typer.echo(msg, err=True)) if verbose else None
     return RollingUpgradeOrchestrator(
         read_client=read_client,
         mutator=mutator,
         ssh_executor=ssh_executor,
         k3s_client=k3s_client,
         snapshot_dir=resolved_snapshot_dir,
+        progress_callback=progress_callback,
     )
 
 
@@ -264,6 +267,14 @@ def upgrade_node_command(
         bool,
         typer.Option("--json", help="Emit structured Pydantic JSON for n8n/Ollama."),
     ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "-v",
+            "--verbose",
+            help="Stream live timestamped step progress to stderr (keeps --json stdout clean).",
+        ),
+    ] = False,
     snapshot_dir: Annotated[
         Path | None,
         typer.Option(
@@ -292,7 +303,11 @@ def upgrade_node_command(
 ) -> None:
     """Safely upgrade a single Proxmox VE node (defaults to --dry-run)."""
     try:
-        orchestrator = build_orchestrator(env_file=env_file, snapshot_dir=snapshot_dir)
+        orchestrator = build_orchestrator(
+            env_file=env_file,
+            snapshot_dir=snapshot_dir,
+            verbose=verbose,
+        )
         report = orchestrator.upgrade_node(
             node,
             dry_run=dry_run,
@@ -327,6 +342,14 @@ def upgrade_cluster_command(
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Emit structured Pydantic JSON for n8n/Ollama."),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "-v",
+            "--verbose",
+            help="Stream live timestamped step progress to stderr (keeps --json stdout clean).",
+        ),
     ] = False,
     order: Annotated[
         str | None,
@@ -370,7 +393,11 @@ def upgrade_cluster_command(
 ) -> None:
     """Serially upgrade Proxmox VE nodes one at a time, halting immediately on any error."""
     try:
-        orchestrator = build_orchestrator(env_file=env_file, snapshot_dir=snapshot_dir)
+        orchestrator = build_orchestrator(
+            env_file=env_file,
+            snapshot_dir=snapshot_dir,
+            verbose=verbose,
+        )
         report = orchestrator.upgrade_cluster(
             dry_run=dry_run,
             order=_parse_csv_list(order),
