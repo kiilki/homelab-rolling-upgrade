@@ -136,3 +136,9 @@ def test_proxmox_settings_candidate_hosts_and_failover() -> None:
     assert switched == "198.51.100.12"
     assert client.active_host == "198.51.100.12"
     assert client.api is api_by_host["198.51.100.12"]
+    assert client.last_failover_error is None
+
+    # When no alternate host is available, last_failover_error explains why
+    unchanged = client.switch_api_host_avoiding({"198.51.100.11", "198.51.100.12"})
+    assert unchanged == "198.51.100.12"
+    assert client.last_failover_error is not None

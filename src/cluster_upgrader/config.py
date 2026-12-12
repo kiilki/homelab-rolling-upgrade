@@ -94,9 +94,10 @@ class SshSettings(BaseSettings):
     @classmethod
     def from_env_file(cls, env_file: Path | None = None) -> SshSettings:
         """Load SSH settings, optionally overriding the ``.env`` path."""
-        if env_file is not None:
-            return cls(_env_file=env_file)  # type: ignore[call-arg]
-        return cls()
+        settings = cls(_env_file=env_file) if env_file is not None else cls()  # type: ignore[call-arg]
+        if settings.key_path is not None:
+            settings.key_path = settings.key_path.expanduser()
+        return settings
 
 
 class K3sSettings(BaseSettings):
@@ -134,6 +135,30 @@ class K3sSettings(BaseSettings):
     @classmethod
     def from_env_file(cls, env_file: Path | None = None) -> K3sSettings:
         """Load K3s settings, optionally overriding the ``.env`` path."""
-        if env_file is not None:
-            return cls(_env_file=env_file)  # type: ignore[call-arg]
-        return cls()
+        settings = cls(_env_file=env_file) if env_file is not None else cls()  # type: ignore[call-arg]
+        if settings.kubeconfig is not None:
+            settings.kubeconfig = settings.kubeconfig.expanduser()
+        return settings
+
+
+class UpgraderSettings(BaseSettings):
+    """General cluster-upgrader runtime settings loaded from environment or .env."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="CLUSTER_UPGRADER_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    snapshot_dir: Path = Field(
+        default=Path("state/snapshots"),
+        description="Directory for persisted pre-upgrade guest power-state snapshots",
+    )
+
+    @classmethod
+    def from_env_file(cls, env_file: Path | None = None) -> UpgraderSettings:
+        """Load upgrader settings, optionally overriding the ``.env`` path."""
+        settings = cls(_env_file=env_file) if env_file is not None else cls()  # type: ignore[call-arg]
+        settings.snapshot_dir = settings.snapshot_dir.expanduser()
+        return settings

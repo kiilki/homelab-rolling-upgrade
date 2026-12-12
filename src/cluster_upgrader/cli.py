@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from pydantic import ValidationError
 
-from cluster_upgrader.config import K3sSettings, ProxmoxSettings, SshSettings
+from cluster_upgrader.config import (
+    K3sSettings,
+    ProxmoxSettings,
+    SshSettings,
+    UpgraderSettings,
+)
 from cluster_upgrader.k3s_client import K3sClient
 from cluster_upgrader.models import (
     CliErrorReport,
@@ -48,8 +52,10 @@ def build_orchestrator(
     mutator = ProxmoxMutator(read_client=read_client)
     ssh_executor = SshHostExecutor(settings=SshSettings.from_env_file(env_file=env_file))
     k3s_client = K3sClient(settings=K3sSettings.from_env_file(env_file=env_file))
-    resolved_snapshot_dir = snapshot_dir or Path(
-        os.environ.get("CLUSTER_UPGRADER_SNAPSHOT_DIR", "state/snapshots")
+    resolved_snapshot_dir = (
+        snapshot_dir.expanduser()
+        if snapshot_dir is not None
+        else UpgraderSettings.from_env_file(env_file=env_file).snapshot_dir
     )
     return RollingUpgradeOrchestrator(
         read_client=read_client,

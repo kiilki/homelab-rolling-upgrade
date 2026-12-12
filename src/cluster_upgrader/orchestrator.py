@@ -554,17 +554,21 @@ class RollingUpgradeOrchestrator:
                 self._mutator.set_ceph_noout(False, dry_run=dry_run)
                 ceph_noout_active = False
 
+                reboot_details: dict[str, Any] = {
+                    "active_api_host": active_api_host,
+                    "previous_boot_id": previous_boot_id,
+                    "new_boot_id": new_boot_id,
+                    "ceph_noout_unset": True,
+                }
+                if self._read_client.last_failover_error:
+                    reboot_details["api_failover_warning"] = self._read_client.last_failover_error
+
                 record_step(
                     current_step,
                     StepStatus.DRY_RUN if dry_run else StepStatus.OK,
                     f"{'Planned' if dry_run else 'Completed'} reboot of '{target_node}' "
                     "with Ceph noout bracketing.",
-                    {
-                        "active_api_host": active_api_host,
-                        "previous_boot_id": previous_boot_id,
-                        "new_boot_id": new_boot_id,
-                        "ceph_noout_unset": True,
-                    },
+                    reboot_details,
                     started_at=step_start,
                 )
             else:

@@ -53,6 +53,7 @@ class ReadOnlyProxmoxClient:
         self._active_host = active_host
         self._candidate_hosts = list(candidate_hosts or ([] if active_host is None else [active_host]))
         self._api_factory = api_factory
+        self._last_failover_error: str | None = None
 
     @property
     def api(self) -> Any:
@@ -63,6 +64,11 @@ class ReadOnlyProxmoxClient:
     def active_host(self) -> str | None:
         """Return the currently active Proxmox API host, if known."""
         return self._active_host
+
+    @property
+    def last_failover_error(self) -> str | None:
+        """Return the most recent API failover error, if switching hosts failed."""
+        return self._last_failover_error
 
     @classmethod
     def _create_api_for_host(cls, settings: ProxmoxSettings, host: str) -> ProxmoxAPI:
@@ -95,6 +101,7 @@ class ReadOnlyProxmoxClient:
         Useful before rebooting the node currently serving the Proxmox API when
         ``PROXMOX_HOSTS`` contains multiple cluster nodes.
         """
+        self._last_failover_error = None
         if not self._api_factory or not self._candidate_hosts:
             return self._active_host
 
@@ -102,18 +109,26 @@ class ReadOnlyProxmoxClient:
         if self._active_host and self._active_host.strip().lower() not in normalized_avoid:
             return self._active_host
 
+        errors: list[str] = []
         for host in self._candidate_hosts:
             if host.strip().lower() in normalized_avoid:
                 continue
             try:
                 candidate_api = self._api_factory(host)
                 candidate_api.version.get()
-            except Exception:
+            except Exception as exc:
+                errors.append(f"{host}: {exc}")
                 continue
             self._api = candidate_api
             self._active_host = host
             return host
 
+        if errors:
+            self._last_failover_error = "; ".join(errors)
+        else:
+            self._last_failover_error = (
+                "No alternate host available in PROXMOX_HOSTS outside rebooting target"
+            )
         return self._active_host
 
     def _get(self, resource: Any, **params: Any) -> Any:

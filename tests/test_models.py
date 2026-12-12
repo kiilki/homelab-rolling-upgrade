@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from cluster_upgrader.config import ProxmoxSettings
+from cluster_upgrader.config import ProxmoxSettings, UpgraderSettings
 from cluster_upgrader.models import (
     GuestInfo,
     GuestStatus,
@@ -240,3 +240,15 @@ def test_proxmox_settings_loads_env_file_and_redacts_secret(tmp_path: Path) -> N
     assert settings.token_value.get_secret_value() == "super-secret-token-value"
     assert "super-secret-token-value" not in repr(settings)
     assert "super-secret-token-value" not in str(settings)
+
+
+def test_upgrader_settings_reads_snapshot_dir_from_env_file(tmp_path: Path) -> None:
+    env_path = tmp_path / "proxmox.env"
+    custom_dir = tmp_path / "custom-snapshots"
+    env_path.write_text(
+        f"CLUSTER_UPGRADER_SNAPSHOT_DIR={custom_dir}\n",
+        encoding="utf-8",
+    )
+
+    settings = UpgraderSettings.from_env_file(env_file=env_path)
+    assert settings.snapshot_dir == custom_dir
