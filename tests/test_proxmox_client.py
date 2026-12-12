@@ -32,7 +32,8 @@ def test_discover_cluster_is_strictly_read_only_and_dynamic(
     assert report.quorum.quorate is True
     assert report.quorum.online_nodes == 3
     assert [n.name for n in report.nodes] == ["pve-calc", "pve02", "pve1"]
-    assert all(n.pve_version == "9.0.1" for n in report.nodes)
+    assert all(n.pve_version == "9.2.31" for n in report.nodes)
+    assert all(n.ip is not None for n in report.nodes)
 
     guests_by_vmid = {g.vmid: g for g in report.guests}
     assert set(guests_by_vmid.keys()) == {101, 102, 201, 301, 302, 9000}

@@ -128,6 +128,7 @@ class NodeInfo(BaseModel):
 
     name: str
     status: str
+    ip: str | None = None
     cpu_usage: float = Field(default=0.0, ge=0.0)
     maxcpu: int = Field(default=0, ge=0)
     mem_used: int = Field(default=0, ge=0)
@@ -139,6 +140,11 @@ class NodeInfo(BaseModel):
     def is_online(self) -> bool:
         """Return True when the node reports online status."""
         return self.status.lower() == "online"
+
+    @property
+    def free_mem(self) -> int:
+        """Return estimated free memory in bytes."""
+        return max(self.maxmem - self.mem_used, 0)
 
 
 class GuestInfo(BaseModel):
@@ -368,3 +374,164 @@ class CliErrorReport(BaseModel):
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     error_type: str
     message: str
+
+
+class TaskStatusInfo(BaseModel):
+    """Proxmox asynchronous task status returned by GET /nodes/{node}/tasks/{upid}/status."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    upid: str
+    node: str
+    status: str
+    exitstatus: str | None = None
+    task_type: str | None = None
+
+    @property
+    def is_complete(self) -> bool:
+        """Return True once the Proxmox task has stopped running."""
+        return self.status.lower() == "stopped"
+
+    @property
+    def succeeded(self) -> bool:
+        """Return True when the task completed cleanly with exitstatus OK."""
+        return self.is_complete and (self.exitstatus or "").upper() == "OK"
+
+
+class K3sNodeInfo(BaseModel):
+    """Live Kubernetes / K3s node status discovered via kubectl."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    ready: bool
+    unschedulable: bool = False
+    roles: list[str] = Field(default_factory=list)
+    internal_ip: str | None = None
+
+
+class CommandResult(BaseModel):
+    """Structured result of an external CLI or SSH command execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    command: list[str]
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+    dry_run: bool = False
+
+
+class HostUpgradePlan(BaseModel):
+    """Pre-upgrade OS & Proxmox package inspection for a single target host."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    node: str
+    ssh_host: str
+    os_id: str | None = None
+    os_version_id: str | None = None
+    os_codename: str | None = None
+    pve_installed_version: str | None = None
+    pve_candidate_version: str | None = None
+    base_files_installed_version: str | None = None
+    base_files_candidate_version: str | None = None
+    upgradable_packages: list[str] = Field(default_factory=list)
+    running_kernel: str | None = None
+    latest_installed_kernel: str | None = None
+    reboot_required: bool = False
+    major_jump_detected: bool = False
+    major_jump_reason: str | None = None
+
+
+class StepStatus(StrEnum):
+    """Outcome of a single step within a node upgrade workflow."""
+
+    OK = "ok"
+    DRY_RUN = "dry_run"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
+class UpgradeStatus(StrEnum):
+    """Terminal status of a node or cluster rolling upgrade run."""
+
+    SUCCEEDED = "succeeded"
+    DRY_RUN = "dry_run"
+    UP_TO_DATE = "up_to_date"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
+class UpgradeStepRecord(BaseModel):
+    """Structured audit entry for a single deterministic upgrade step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    step: str
+    status: StepStatus
+    started_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    finished_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class MigratedGuestRecord(BaseModel):
+    """Tracks a guest live-migrated away from its home node during an upgrade."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    vmid: int = Field(..., ge=1)
+    name: str
+    guest_type: GuestType
+    home_node: str
+    current_node: str
+    k3s_node_name: str | None = None
+    rebalanced_back: bool = False
+
+
+class FailureDiagnostics(BaseModel):
+    """Structured halt-on-error handoff payload for n8n/Ollama and human operators."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    failed_step: str
+    error_type: str
+    error_message: str
+    snapshot_path: str | None = None
+    migrated_guests: list[MigratedGuestRecord] = Field(default_factory=list)
+    cordoned_k3s_nodes: list[str] = Field(default_factory=list)
+    ceph_noout_active: bool = False
+    operator_guidance: list[str] = Field(default_factory=list)
+
+
+class NodeUpgradeReport(BaseModel):
+    """Top-level JSON report emitted by ``cluster-upgrader upgrade-node --json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    node: str
+    dry_run: bool
+    status: UpgradeStatus
+    snapshot_path: str | None = None
+    preflight_passed: bool = False
+    steps: list[UpgradeStepRecord] = Field(default_factory=list)
+    migrated_guests: list[MigratedGuestRecord] = Field(default_factory=list)
+    restarted_vmids: list[int] = Field(default_factory=list)
+    skipped_stopped_vmids: list[int] = Field(default_factory=list)
+    diagnostics: FailureDiagnostics | None = None
+
+
+class ClusterUpgradeReport(BaseModel):
+    """Top-level JSON report emitted by ``cluster-upgrader upgrade-cluster --json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    dry_run: bool
+    status: UpgradeStatus
+    planned_order: list[str] = Field(default_factory=list)
+    node_reports: list[NodeUpgradeReport] = Field(default_factory=list)
+    halted_on_node: str | None = None
+    diagnostics: FailureDiagnostics | None = None

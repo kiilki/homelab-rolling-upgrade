@@ -1,21 +1,29 @@
-"""Typer CLI entrypoint for cluster-upgrader (Phase 1: read-only discovery & preflight)."""
+"""Typer CLI entrypoint for cluster-upgrader (discovery, preflight, and serial rolling upgrades)."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from pydantic import ValidationError
 
-from cluster_upgrader.config import ProxmoxSettings
+from cluster_upgrader.config import K3sSettings, ProxmoxSettings, SshSettings
+from cluster_upgrader.k3s_client import K3sClient
 from cluster_upgrader.models import (
     CliErrorReport,
     ClusterDiscoveryReport,
+    ClusterUpgradeReport,
+    NodeUpgradeReport,
     PreflightReport,
+    UpgradeStatus,
 )
+from cluster_upgrader.orchestrator import RollingUpgradeOrchestrator
 from cluster_upgrader.preflight import evaluate_preflight
 from cluster_upgrader.proxmox_client import ProxmoxClientError, ReadOnlyProxmoxClient
+from cluster_upgrader.proxmox_mutator import ProxmoxMutator
+from cluster_upgrader.ssh_executor import SshHostExecutor
 
 app = typer.Typer(
     name="cluster-upgrader",
@@ -28,6 +36,35 @@ def build_proxmox_client(env_file: Path | None = None) -> ReadOnlyProxmoxClient:
     """Create a strictly read-only Proxmox client from environment configuration."""
     settings = ProxmoxSettings.from_env_file(env_file=env_file)
     return ReadOnlyProxmoxClient.from_settings(settings)
+
+
+def build_orchestrator(
+    *,
+    env_file: Path | None = None,
+    snapshot_dir: Path | None = None,
+) -> RollingUpgradeOrchestrator:
+    """Assemble the Phase 2 rolling upgrade orchestrator from environment settings."""
+    read_client = build_proxmox_client(env_file=env_file)
+    mutator = ProxmoxMutator(read_client=read_client)
+    ssh_executor = SshHostExecutor(settings=SshSettings.from_env_file(env_file=env_file))
+    k3s_client = K3sClient(settings=K3sSettings.from_env_file(env_file=env_file))
+    resolved_snapshot_dir = snapshot_dir or Path(
+        os.environ.get("CLUSTER_UPGRADER_SNAPSHOT_DIR", "state/snapshots")
+    )
+    return RollingUpgradeOrchestrator(
+        read_client=read_client,
+        mutator=mutator,
+        ssh_executor=ssh_executor,
+        k3s_client=k3s_client,
+        snapshot_dir=resolved_snapshot_dir,
+    )
+
+
+def _parse_csv_list(raw: str | None) -> list[str] | None:
+    if not raw:
+        return None
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    return items or None
 
 
 def _emit_error(error_type: str, message: str, *, json_output: bool) -> None:
@@ -51,7 +88,8 @@ def _render_discovery_text(report: ClusterDiscoveryReport) -> str:
     ]
     for node in report.nodes:
         ver = f", pve={node.pve_version}" if node.pve_version else ""
-        lines.append(f"  - {node.name}: {node.status}{ver}")
+        ip = f", ip={node.ip}" if node.ip else ""
+        lines.append(f"  - {node.name}: {node.status}{ip}{ver}")
     lines.append(f"Guests ({len(report.guests)}):")
     for guest in report.guests:
         pci = f", hostpci={list(guest.hostpci_devices.keys())}" if guest.has_hostpci else ""
@@ -81,6 +119,42 @@ def _render_preflight_text(report: PreflightReport) -> str:
                 f"stay_stopped={item.stay_stopped_vmids}, "
                 f"critical_pinned={item.critical_pinned_running_vmids})"
             )
+    return "\n".join(lines)
+
+
+def _render_node_upgrade_text(report: NodeUpgradeReport) -> str:
+    mode = "DRY-RUN" if report.dry_run else "EXECUTE"
+    lines = [f"Upgrade Node '{report.node}' [{mode}]: {report.status.value.upper()}"]
+    for step in report.steps:
+        lines.append(f"  [{step.status.value.upper()}] {step.step}: {step.message}")
+    if report.diagnostics is not None:
+        lines.append(
+            f"Diagnostics ({report.diagnostics.failed_step} / {report.diagnostics.error_type}): "
+            f"{report.diagnostics.error_message}"
+        )
+        for tip in report.diagnostics.operator_guidance:
+            lines.append(f"  * {tip}")
+    return "\n".join(lines)
+
+
+def _render_cluster_upgrade_text(report: ClusterUpgradeReport) -> str:
+    mode = "DRY-RUN" if report.dry_run else "EXECUTE"
+    lines = [
+        f"Cluster Rolling Upgrade [{mode}]: {report.status.value.upper()} "
+        f"(order={report.planned_order})"
+    ]
+    for node_report in report.node_reports:
+        lines.append(
+            f"  - {node_report.node}: {node_report.status.value.upper()} "
+            f"(restarted={node_report.restarted_vmids}, "
+            f"migrated={[g.vmid for g in node_report.migrated_guests]})"
+        )
+    if report.halted_on_node:
+        lines.append(f"HALTED ON NODE: {report.halted_on_node}")
+    if report.diagnostics is not None:
+        lines.append(f"  Reason: {report.diagnostics.error_message}")
+        for tip in report.diagnostics.operator_guidance:
+            lines.append(f"  * {tip}")
     return "\n".join(lines)
 
 
@@ -163,6 +237,153 @@ def preflight_command(
         typer.echo(_render_preflight_text(report))
 
     if not report.passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("upgrade-node")
+def upgrade_node_command(
+    node: Annotated[
+        str,
+        typer.Option("--node", help="Target Proxmox VE node to upgrade serially."),
+    ],
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run/--no-dry-run",
+            help="Plan and validate without mutating infrastructure (defaults to --dry-run).",
+        ),
+    ] = True,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured Pydantic JSON for n8n/Ollama."),
+    ] = False,
+    snapshot_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot-dir",
+            help="Directory to store persisted pre-upgrade guest power-state snapshots.",
+        ),
+    ] = None,
+    rebalance_back: Annotated[
+        bool,
+        typer.Option(
+            "--rebalance-back/--no-rebalance-back",
+            help="Migrate live-migrated guests back to their home node after clean recovery.",
+        ),
+    ] = True,
+    force_reboot: Annotated[
+        bool,
+        typer.Option(
+            "--force-reboot",
+            help="Reboot the node even if no new kernel or reboot-required flag is detected.",
+        ),
+    ] = False,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Optional path to a .env file."),
+    ] = None,
+) -> None:
+    """Safely upgrade a single Proxmox VE node (defaults to --dry-run)."""
+    try:
+        orchestrator = build_orchestrator(env_file=env_file, snapshot_dir=snapshot_dir)
+        report = orchestrator.upgrade_node(
+            node,
+            dry_run=dry_run,
+            rebalance_back=rebalance_back,
+            force_reboot=force_reboot,
+        )
+    except ValidationError as exc:
+        _emit_error("ConfigurationError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+    except ProxmoxClientError as exc:
+        _emit_error("ProxmoxClientError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo(_render_node_upgrade_text(report))
+
+    if report.status == UpgradeStatus.FAILED:
+        raise typer.Exit(code=1)
+
+
+@app.command("upgrade-cluster")
+def upgrade_cluster_command(
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run/--no-dry-run",
+            help="Plan and validate without mutating infrastructure (defaults to --dry-run).",
+        ),
+    ] = True,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured Pydantic JSON for n8n/Ollama."),
+    ] = False,
+    order: Annotated[
+        str | None,
+        typer.Option(
+            "--order",
+            help="Optional comma-separated serial node upgrade order (e.g. pve4,pve02,pve1,pve-calc).",
+        ),
+    ] = None,
+    skip_nodes: Annotated[
+        str | None,
+        typer.Option(
+            "--skip-nodes",
+            help="Optional comma-separated node names to skip.",
+        ),
+    ] = None,
+    snapshot_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--snapshot-dir",
+            help="Directory to store persisted pre-upgrade guest power-state snapshots.",
+        ),
+    ] = None,
+    rebalance_back: Annotated[
+        bool,
+        typer.Option(
+            "--rebalance-back/--no-rebalance-back",
+            help="Migrate live-migrated guests back to their home node after clean recovery.",
+        ),
+    ] = True,
+    force_reboot: Annotated[
+        bool,
+        typer.Option(
+            "--force-reboot",
+            help="Reboot nodes even if no new kernel or reboot-required flag is detected.",
+        ),
+    ] = False,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Optional path to a .env file."),
+    ] = None,
+) -> None:
+    """Serially upgrade Proxmox VE nodes one at a time, halting immediately on any error."""
+    try:
+        orchestrator = build_orchestrator(env_file=env_file, snapshot_dir=snapshot_dir)
+        report = orchestrator.upgrade_cluster(
+            dry_run=dry_run,
+            order=_parse_csv_list(order),
+            skip_nodes=_parse_csv_list(skip_nodes),
+            rebalance_back=rebalance_back,
+            force_reboot=force_reboot,
+        )
+    except ValidationError as exc:
+        _emit_error("ConfigurationError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+    except ProxmoxClientError as exc:
+        _emit_error("ProxmoxClientError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo(_render_cluster_upgrade_text(report))
+
+    if report.status == UpgradeStatus.FAILED:
         raise typer.Exit(code=1)
 
 

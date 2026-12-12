@@ -1,0 +1,138 @@
+"""Unit tests for ProxmoxMutator, dry-run gating, target selection, and API failover."""
+
+from __future__ import annotations
+
+import pytest
+
+from cluster_upgrader.config import ProxmoxSettings
+from cluster_upgrader.models import GuestStatus, GuestType, NodeInfo
+from cluster_upgrader.proxmox_client import ReadOnlyProxmoxClient
+from cluster_upgrader.proxmox_mutator import (
+    ProxmoxMutationError,
+    ProxmoxMutator,
+    select_migration_target,
+)
+from tests.conftest import (
+    MockProxmoxAPI,
+    build_mock_proxmox_api,
+    build_writable_mock_proxmox_api,
+)
+
+
+def test_select_migration_target_picks_highest_free_ram() -> None:
+    nodes = [
+        NodeInfo(name="pve1", status="online", mem_used=25_000, maxmem=32_000),
+        NodeInfo(name="pve02", status="online", mem_used=12_000, maxmem=32_000),  # 20_000 free
+        NodeInfo(name="pve-storage", status="online", mem_used=6_000, maxmem=32_000),  # 26_000 free
+        NodeInfo(name="pve4", status="offline", mem_used=0, maxmem=64_000),
+    ]
+
+    chosen = select_migration_target("pve1", nodes)
+    assert chosen.name == "pve-storage"
+
+    # When pve-storage has 10_000 reserved, pve02 wins
+    chosen_after_reserve = select_migration_target(
+        "pve1",
+        nodes,
+        reserved_mem_by_node={"pve-storage": 10_000},
+    )
+    assert chosen_after_reserve.name == "pve02"
+
+
+def test_select_migration_target_raises_when_no_online_peer() -> None:
+    nodes = [
+        NodeInfo(name="pve1", status="online"),
+        NodeInfo(name="pve02", status="offline"),
+    ]
+    with pytest.raises(ProxmoxMutationError, match="No eligible online peer"):
+        select_migration_target("pve1", nodes)
+
+
+def test_mutator_dry_run_issues_zero_writes_against_readonly_mock(
+    healthy_mock_api: MockProxmoxAPI,
+) -> None:
+    # Strictly read-only MockProxmoxAPI raises AssertionError on any POST/PUT/DELETE
+    read_client = ReadOnlyProxmoxClient(api=healthy_mock_api)
+    mutator = ProxmoxMutator(read_client=read_client, sleep_fn=lambda _: None)
+
+    assert mutator.set_ceph_noout(True, dry_run=True)["dry_run"] is True
+    assert mutator.migrate_qemu_guest("pve1", 101, "pve02", dry_run=True).startswith("DRYRUN:")
+    assert mutator.shutdown_guest("pve-calc", GuestType.QEMU, 301, dry_run=True).startswith("DRYRUN:")
+    assert mutator.start_guest("pve-calc", GuestType.QEMU, 301, dry_run=True).startswith("DRYRUN:")
+    assert mutator.reboot_node("pve-calc", dry_run=True)["dry_run"] is True
+
+
+def test_mutator_live_operations_and_state_updates() -> None:
+    api = build_writable_mock_proxmox_api()
+    read_client = ReadOnlyProxmoxClient(api=api)
+    mutator = ProxmoxMutator(read_client=read_client, sleep_fn=lambda _: None)
+
+    # Ceph noout set & unset
+    mutator.set_ceph_noout(True, dry_run=False)
+    assert "noout" in read_client.get_ceph_flags()
+    mutator.set_ceph_noout(False, dry_run=False)
+    assert "noout" not in read_client.get_ceph_flags()
+    assert api.noout_history == [True, False]
+
+    # Live migration of QEMU VM 101 from pve1 -> pve-calc
+    upid = mutator.migrate_qemu_guest("pve1", 101, "pve-calc", online=True, dry_run=False)
+    assert upid.startswith("UPID:pve1:")
+    assert ("pve1", 101, "pve-calc") in api.migrated_vmids
+
+    # Clean shutdown & start of GPU passthrough VM 301 on pve-calc
+    mutator.shutdown_guest("pve-calc", GuestType.QEMU, 301, dry_run=False)
+    assert read_client.get_guest_status("pve-calc", GuestType.QEMU, 301) == GuestStatus.STOPPED
+    mutator.start_guest("pve-calc", GuestType.QEMU, 301, dry_run=False)
+    assert read_client.get_guest_status("pve-calc", GuestType.QEMU, 301) == GuestStatus.RUNNING
+
+    # Clean shutdown & start of LXC 201 on pve02
+    mutator.shutdown_guest("pve02", GuestType.LXC, 201, dry_run=False)
+    assert read_client.get_guest_status("pve02", GuestType.LXC, 201) == GuestStatus.STOPPED
+    mutator.start_guest("pve02", GuestType.LXC, 201, dry_run=False)
+    assert read_client.get_guest_status("pve02", GuestType.LXC, 201) == GuestStatus.RUNNING
+
+    # Reboot node
+    mutator.reboot_node("pve-calc", dry_run=False)
+    assert api.rebooted_nodes == ["pve-calc"]
+
+
+def test_mutator_raises_on_failed_task_exitstatus() -> None:
+    api = build_writable_mock_proxmox_api(
+        task_exit_overrides={"/nodes/pve1/qemu/101/migrate": "migration aborted: storage error"}
+    )
+    read_client = ReadOnlyProxmoxClient(api=api)
+    mutator = ProxmoxMutator(read_client=read_client, sleep_fn=lambda _: None)
+
+    with pytest.raises(ProxmoxMutationError, match="migration aborted"):
+        mutator.migrate_qemu_guest("pve1", 101, "pve02", dry_run=False)
+
+
+def test_proxmox_settings_candidate_hosts_and_failover() -> None:
+    settings = ProxmoxSettings(
+        host="198.51.100.11",
+        hosts="198.51.100.12, 198.51.100.11, 198.51.100.13",
+        user="upgrader@pve",
+        token_name="tok",
+        token_value="secret",  # type: ignore[arg-type]
+    )
+    assert settings.candidate_hosts() == [
+        "198.51.100.11",
+        "198.51.100.12",
+        "198.51.100.13",
+    ]
+
+    api_by_host = {
+        "198.51.100.11": build_mock_proxmox_api(),
+        "198.51.100.12": build_mock_proxmox_api(),
+    }
+    client = ReadOnlyProxmoxClient(
+        api=api_by_host["198.51.100.11"],
+        active_host="198.51.100.11",
+        candidate_hosts=["198.51.100.11", "198.51.100.12"],
+        api_factory=lambda host: api_by_host[host],
+    )
+
+    switched = client.switch_api_host_avoiding({"pve1", "198.51.100.11"})
+    assert switched == "198.51.100.12"
+    assert client.active_host == "198.51.100.12"
+    assert client.api is api_by_host["198.51.100.12"]

@@ -22,7 +22,11 @@ class ProxmoxSettings(BaseSettings):
         extra="ignore",
     )
 
-    host: str = Field(..., min_length=1, description="Proxmox VE API hostname or IP")
+    host: str = Field(..., min_length=1, description="Primary Proxmox VE API hostname or IP")
+    hosts: str = Field(
+        default="",
+        description="Optional comma-separated Proxmox VE API hosts for multi-node failover",
+    )
     port: int = Field(default=8006, ge=1, le=65535, description="Proxmox VE API port")
     user: str = Field(..., min_length=1, description="Proxmox user (e.g. upgrader@pve)")
     token_name: str = Field(..., min_length=1, description="Proxmox API token name")
@@ -30,9 +34,106 @@ class ProxmoxSettings(BaseSettings):
     verify_ssl: bool = Field(default=True, description="Verify TLS certificates")
     timeout: int = Field(default=15, ge=1, le=300, description="HTTP request timeout in seconds")
 
+    def candidate_hosts(self) -> list[str]:
+        """Return deduplicated ordered Proxmox API hosts starting with primary ``host``."""
+        seen: set[str] = set()
+        ordered: list[str] = []
+        raw_items = [self.host, *(part.strip() for part in self.hosts.split(","))]
+        for item in raw_items:
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                ordered.append(cleaned)
+        return ordered
+
     @classmethod
     def from_env_file(cls, env_file: Path | None = None) -> ProxmoxSettings:
         """Load settings, optionally overriding the ``.env`` path."""
+        if env_file is not None:
+            return cls(_env_file=env_file)  # type: ignore[call-arg]
+        return cls()
+
+
+class SshSettings(BaseSettings):
+    """OpenSSH transport settings for non-interactive Proxmox host OS upgrades."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="SSH_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    user: str = Field(default="root", min_length=1, description="SSH username on Proxmox nodes")
+    port: int = Field(default=22, ge=1, le=65535, description="SSH port")
+    key_path: Path | None = Field(
+        default=None,
+        description="Optional path to dedicated SSH private key",
+    )
+    connect_timeout: int = Field(
+        default=10,
+        ge=1,
+        le=120,
+        description="SSH TCP connect timeout in seconds",
+    )
+    command_timeout: int = Field(
+        default=900,
+        ge=30,
+        le=7200,
+        description="Maximum duration for a remote apt-get command in seconds",
+    )
+    strict_host_key_checking: str = Field(
+        default="accept-new",
+        description="OpenSSH StrictHostKeyChecking option (yes, accept-new)",
+    )
+    host_overrides: dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional mapping of Proxmox node name to SSH host/IP override",
+    )
+
+    @classmethod
+    def from_env_file(cls, env_file: Path | None = None) -> SshSettings:
+        """Load SSH settings, optionally overriding the ``.env`` path."""
+        if env_file is not None:
+            return cls(_env_file=env_file)  # type: ignore[call-arg]
+        return cls()
+
+
+class K3sSettings(BaseSettings):
+    """kubectl settings for K3s node drain and uncordon operations."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="K3S_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    kubeconfig: Path | None = Field(
+        default=None,
+        description="Optional explicit kubeconfig file path",
+    )
+    kubectl_bin: str = Field(
+        default="kubectl",
+        min_length=1,
+        description="Path or binary name for kubectl",
+    )
+    drain_timeout_seconds: int = Field(
+        default=300,
+        ge=30,
+        le=1800,
+        description="kubectl drain timeout in seconds (Invariant 6 default: 300s)",
+    )
+    ready_timeout_seconds: int = Field(
+        default=300,
+        ge=30,
+        le=1800,
+        description="Timeout waiting for a K3s node to report Ready=True",
+    )
+
+    @classmethod
+    def from_env_file(cls, env_file: Path | None = None) -> K3sSettings:
+        """Load K3s settings, optionally overriding the ``.env`` path."""
         if env_file is not None:
             return cls(_env_file=env_file)  # type: ignore[call-arg]
         return cls()

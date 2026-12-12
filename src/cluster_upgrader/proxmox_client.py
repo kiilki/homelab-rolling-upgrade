@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 
 from proxmoxer import ProxmoxAPI
@@ -19,6 +20,7 @@ from cluster_upgrader.models import (
     NodeInfo,
     PgStateCount,
     PreUpgradePowerSnapshot,
+    TaskStatusInfo,
     classify_guest_disposition,
     is_pg_state_clean,
     parse_proxmox_tags,
@@ -36,17 +38,36 @@ class ReadOnlyProxmoxClient:
     """Read-only wrapper over ``proxmoxer.ProxmoxAPI``.
 
     Only ``GET`` requests are permitted in this module. State-changing Proxmox
-    mutations belong in a separate module with explicit dry-run gating.
+    mutations belong in ``proxmox_mutator.py`` with explicit dry-run gating.
     """
 
-    def __init__(self, api: Any) -> None:
+    def __init__(
+        self,
+        api: Any,
+        *,
+        active_host: str | None = None,
+        candidate_hosts: list[str] | None = None,
+        api_factory: Callable[[str], Any] | None = None,
+    ) -> None:
         self._api = api
+        self._active_host = active_host
+        self._candidate_hosts = list(candidate_hosts or ([] if active_host is None else [active_host]))
+        self._api_factory = api_factory
+
+    @property
+    def api(self) -> Any:
+        """Return the active underlying proxmoxer client instance."""
+        return self._api
+
+    @property
+    def active_host(self) -> str | None:
+        """Return the currently active Proxmox API host, if known."""
+        return self._active_host
 
     @classmethod
-    def from_settings(cls, settings: ProxmoxSettings) -> ReadOnlyProxmoxClient:
-        """Build a live Proxmox API client from validated environment settings."""
-        api = ProxmoxAPI(
-            settings.host,
+    def _create_api_for_host(cls, settings: ProxmoxSettings, host: str) -> ProxmoxAPI:
+        return ProxmoxAPI(
+            host,
             port=settings.port,
             user=settings.user,
             token_name=settings.token_name,
@@ -54,7 +75,46 @@ class ReadOnlyProxmoxClient:
             verify_ssl=settings.verify_ssl,
             timeout=settings.timeout,
         )
-        return cls(api=api)
+
+    @classmethod
+    def from_settings(cls, settings: ProxmoxSettings) -> ReadOnlyProxmoxClient:
+        """Build a live Proxmox API client from validated environment settings."""
+        hosts = settings.candidate_hosts()
+        primary = hosts[0]
+        api = cls._create_api_for_host(settings, primary)
+        return cls(
+            api=api,
+            active_host=primary,
+            candidate_hosts=hosts,
+            api_factory=lambda host: cls._create_api_for_host(settings, host),
+        )
+
+    def switch_api_host_avoiding(self, avoid_hosts: set[str]) -> str | None:
+        """Switch to a reachable peer Proxmox API host that is not in ``avoid_hosts``.
+
+        Useful before rebooting the node currently serving the Proxmox API when
+        ``PROXMOX_HOSTS`` contains multiple cluster nodes.
+        """
+        if not self._api_factory or not self._candidate_hosts:
+            return self._active_host
+
+        normalized_avoid = {h.strip().lower() for h in avoid_hosts if h and h.strip()}
+        if self._active_host and self._active_host.strip().lower() not in normalized_avoid:
+            return self._active_host
+
+        for host in self._candidate_hosts:
+            if host.strip().lower() in normalized_avoid:
+                continue
+            try:
+                candidate_api = self._api_factory(host)
+                candidate_api.version.get()
+            except Exception:
+                continue
+            self._api = candidate_api
+            self._active_host = host
+            return host
+
+        return self._active_host
 
     def _get(self, resource: Any, **params: Any) -> Any:
         """Execute a strictly read-only GET request on a proxmoxer resource."""
@@ -65,12 +125,31 @@ class ReadOnlyProxmoxClient:
         except Exception as exc:
             raise ProxmoxClientError(f"Proxmox API GET failed: {exc}") from exc
 
-    def get_cluster_quorum(self) -> ClusterQuorumInfo:
-        """Discover cluster name, quorum state, and online node counts via GET /cluster/status."""
+    def _get_cluster_status_raw(self) -> list[dict[str, Any]]:
         raw_items = self._get(self._api.cluster.status)
         if not isinstance(raw_items, list):
             raise ProxmoxClientError("Unexpected /cluster/status payload: expected list")
+        return [item for item in raw_items if isinstance(item, dict)]
 
+    @staticmethod
+    def _extract_node_ips(raw_items: list[dict[str, Any]]) -> dict[str, str]:
+        node_ips: dict[str, str] = {}
+        for item in raw_items:
+            if str(item.get("type", "")).lower() != "node":
+                continue
+            name = item.get("name")
+            ip = item.get("ip")
+            if name and ip:
+                node_ips[str(name)] = str(ip)
+        return node_ips
+
+    def get_cluster_quorum(self) -> ClusterQuorumInfo:
+        """Discover cluster name, quorum state, and online node counts via GET /cluster/status."""
+        raw_items = self._get_cluster_status_raw()
+        return self._parse_cluster_quorum(raw_items)
+
+    @staticmethod
+    def _parse_cluster_quorum(raw_items: list[dict[str, Any]]) -> ClusterQuorumInfo:
         cluster_name = "unknown"
         quorate = False
         expected_votes = 0
@@ -78,8 +157,6 @@ class ReadOnlyProxmoxClient:
         total_nodes = 0
 
         for item in raw_items:
-            if not isinstance(item, dict):
-                continue
             item_type = str(item.get("type", "")).lower()
             if item_type == "cluster":
                 cluster_name = str(item.get("name") or "unknown")
@@ -110,8 +187,15 @@ class ReadOnlyProxmoxClient:
                 return str(version)
         return None
 
-    def get_nodes(self) -> list[NodeInfo]:
-        """Discover all Proxmox VE nodes via GET /nodes."""
+    def get_nodes(self, *, node_ips: dict[str, str] | None = None) -> list[NodeInfo]:
+        """Discover all Proxmox VE nodes via GET /nodes (enriched with IPs from /cluster/status)."""
+        resolved_ips = node_ips
+        if resolved_ips is None:
+            try:
+                resolved_ips = self._extract_node_ips(self._get_cluster_status_raw())
+            except ProxmoxClientError:
+                resolved_ips = {}
+
         raw_nodes = self._get(self._api.nodes)
         if not isinstance(raw_nodes, list):
             raise ProxmoxClientError("Unexpected /nodes payload: expected list")
@@ -127,6 +211,7 @@ class ReadOnlyProxmoxClient:
                 NodeInfo(
                     name=name,
                     status=status,
+                    ip=resolved_ips.get(name),
                     cpu_usage=float(item.get("cpu", 0.0) or 0.0),
                     maxcpu=int(item.get("maxcpu", 0) or 0),
                     mem_used=int(item.get("mem", 0) or 0),
@@ -152,8 +237,27 @@ class ReadOnlyProxmoxClient:
             )
         return payload
 
+    def get_guest_status(self, node: str, guest_type: GuestType, vmid: int) -> GuestStatus:
+        """Read current power status via GET /nodes/{node}/{qemu|lxc}/{vmid}/status/current."""
+        node_api = self._api.nodes(node)
+        resource = (
+            node_api.qemu(vmid).status.current
+            if guest_type == GuestType.QEMU
+            else node_api.lxc(vmid).status.current
+        )
+        payload = self._get(resource)
+        if not isinstance(payload, dict):
+            raise ProxmoxClientError(
+                f"Unexpected status payload for {guest_type.value}/{vmid} on {node}"
+            )
+        raw_status = str(payload.get("status", "unknown")).lower()
+        try:
+            return GuestStatus(raw_status)
+        except ValueError:
+            return GuestStatus.UNKNOWN
+
     def get_guests(self, nodes: list[NodeInfo] | None = None) -> list[GuestInfo]:
-        """Discover all QEMU VMs and LXC containers and inspect configs for hostpci* & tags."""
+        """Discover all QEMU VMs and LXC containers and inspect configs for hostpci*, usb*, & tags."""
         discovered_nodes = nodes if nodes is not None else self.get_nodes()
         online_nodes = {n.name for n in discovered_nodes if n.is_online}
 
@@ -319,6 +423,40 @@ class ReadOnlyProxmoxClient:
             error=last_error or "Unable to retrieve Ceph status from any online node",
         )
 
+    def get_ceph_flags(self) -> set[str]:
+        """Return currently enabled cluster-wide Ceph flags via GET /cluster/ceph/flags."""
+        raw = self._get(self._api.cluster.ceph.flags)
+        flags: set[str] = set()
+        if isinstance(raw, list):
+            for entry in raw:
+                if isinstance(entry, dict) and entry.get("name") and bool(int(entry.get("value", 0))):
+                    flags.add(str(entry["name"]).strip().lower())
+        elif isinstance(raw, dict):
+            for key, value in raw.items():
+                if bool(value):
+                    flags.add(str(key).strip().lower())
+        elif isinstance(raw, str):
+            for token in raw.split(","):
+                cleaned = token.strip().lower()
+                if cleaned:
+                    flags.add(cleaned)
+        return flags
+
+    def get_task_status(self, node: str, upid: str) -> TaskStatusInfo:
+        """Inspect a Proxmox UPID task status via GET /nodes/{node}/tasks/{upid}/status."""
+        payload = self._get(self._api.nodes(node).tasks(upid).status)
+        if not isinstance(payload, dict):
+            raise ProxmoxClientError(f"Unexpected task status payload for {upid} on {node}")
+        return TaskStatusInfo(
+            upid=upid,
+            node=node,
+            status=str(payload.get("status", "unknown")),
+            exitstatus=(
+                str(payload["exitstatus"]) if payload.get("exitstatus") not in (None, "") else None
+            ),
+            task_type=(str(payload["type"]) if payload.get("type") not in (None, "") else None),
+        )
+
     def get_active_backups(self) -> list[BackupTaskInfo]:
         """Detect currently running vzdump backup tasks via GET /cluster/tasks."""
         raw_tasks = self._get(self._api.cluster.tasks)
@@ -359,8 +497,10 @@ class ReadOnlyProxmoxClient:
 
     def discover_cluster(self) -> ClusterDiscoveryReport:
         """Run full read-only cluster discovery and construct a pre-upgrade power snapshot."""
-        quorum = self.get_cluster_quorum()
-        nodes = self.get_nodes()
+        raw_cluster_status = self._get_cluster_status_raw()
+        quorum = self._parse_cluster_quorum(raw_cluster_status)
+        node_ips = self._extract_node_ips(raw_cluster_status)
+        nodes = self.get_nodes(node_ips=node_ips)
         guests = self.get_guests(nodes=nodes)
         ceph = self.get_ceph_health(nodes=nodes)
         active_backups = self.get_active_backups()

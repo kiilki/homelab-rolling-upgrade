@@ -9,14 +9,27 @@ import pytest
 from typer.testing import CliRunner
 
 from cluster_upgrader import cli
+from cluster_upgrader.k3s_client import K3sClient
 from cluster_upgrader.models import (
     CliErrorReport,
     ClusterDiscoveryReport,
+    ClusterUpgradeReport,
+    NodeUpgradeReport,
     PreflightReport,
     PreUpgradePowerSnapshot,
+    UpgradeStatus,
 )
+from cluster_upgrader.orchestrator import RollingUpgradeOrchestrator
 from cluster_upgrader.proxmox_client import ProxmoxClientError, ReadOnlyProxmoxClient
-from tests.conftest import build_healthy_ceph_status, build_mock_proxmox_api
+from cluster_upgrader.proxmox_mutator import ProxmoxMutator
+from cluster_upgrader.ssh_executor import SshHostExecutor
+from tests.conftest import (
+    FakeK3sRunner,
+    FakeSshRunner,
+    build_healthy_ceph_status,
+    build_mock_proxmox_api,
+    build_writable_mock_proxmox_api,
+)
 
 runner = CliRunner()
 
@@ -169,3 +182,99 @@ def test_cli_discover_human_readable_output(
     # Ensure stdout is plain text rather than JSON when --json is omitted
     with pytest.raises(json.JSONDecodeError):
         json.loads(result.stdout)
+
+
+def _make_mock_orchestrator(tmp_path: Path, *, ceph_status: dict | None = None) -> RollingUpgradeOrchestrator:
+    api = build_writable_mock_proxmox_api(ceph_status=ceph_status)
+    read_client = ReadOnlyProxmoxClient(api=api)
+    return RollingUpgradeOrchestrator(
+        read_client=read_client,
+        mutator=ProxmoxMutator(read_client=read_client, sleep_fn=lambda _: None),
+        ssh_executor=SshHostExecutor(
+            runner=FakeSshRunner(boot_id_sequence=["b1", "b2", "b3", "b4", "b5", "b6"]),
+            sleep_fn=lambda _: None,
+        ),
+        k3s_client=K3sClient(runner=FakeK3sRunner(), sleep_fn=lambda _: None),
+        snapshot_dir=tmp_path / "snapshots",
+        sleep_fn=lambda _: None,
+    )
+
+
+def test_cli_upgrade_node_defaults_to_dry_run_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    orchestrator = _make_mock_orchestrator(tmp_path)
+    monkeypatch.setattr(cli, "build_orchestrator", lambda **kwargs: orchestrator)
+
+    result = runner.invoke(cli.app, ["upgrade-node", "--node", "pve1", "--json"])
+
+    assert result.exit_code == 0, result.output
+    report = NodeUpgradeReport.model_validate_json(result.stdout)
+    assert report.dry_run is True
+    assert report.status == UpgradeStatus.DRY_RUN
+    assert report.node == "pve1"
+
+
+def test_cli_upgrade_node_live_execute_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    orchestrator = _make_mock_orchestrator(tmp_path)
+    monkeypatch.setattr(cli, "build_orchestrator", lambda **kwargs: orchestrator)
+
+    result = runner.invoke(
+        cli.app,
+        ["upgrade-node", "--node", "pve-calc", "--no-dry-run", "--json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    report = NodeUpgradeReport.model_validate_json(result.stdout)
+    assert report.dry_run is False
+    assert report.status == UpgradeStatus.SUCCEEDED
+    assert report.restarted_vmids == [301]
+    assert report.skipped_stopped_vmids == [302]
+
+
+def test_cli_upgrade_node_exits_1_on_ceph_degraded(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    degraded = build_healthy_ceph_status(
+        status="HEALTH_WARN",
+        num_pgs=128,
+        pgs_by_state=[
+            {"state_name": "active+clean", "count": 120},
+            {"state_name": "active+undersized+degraded", "count": 8},
+        ],
+    )
+    orchestrator = _make_mock_orchestrator(tmp_path, ceph_status=degraded)
+    monkeypatch.setattr(cli, "build_orchestrator", lambda **kwargs: orchestrator)
+
+    result = runner.invoke(cli.app, ["upgrade-node", "--node", "pve1", "--json"])
+
+    assert result.exit_code == 1
+    report = NodeUpgradeReport.model_validate_json(result.stdout)
+    assert report.status == UpgradeStatus.FAILED
+    assert report.diagnostics is not None
+    assert report.diagnostics.failed_step == "preflight"
+
+
+def test_cli_upgrade_cluster_dry_run_order_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    orchestrator = _make_mock_orchestrator(tmp_path)
+    monkeypatch.setattr(cli, "build_orchestrator", lambda **kwargs: orchestrator)
+
+    result = runner.invoke(
+        cli.app,
+        ["upgrade-cluster", "--order", "pve02,pve1", "--json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    report = ClusterUpgradeReport.model_validate_json(result.stdout)
+    assert report.dry_run is True
+    assert report.status == UpgradeStatus.DRY_RUN
+    assert report.planned_order == ["pve02", "pve1"]
+    assert [r.node for r in report.node_reports] == ["pve02", "pve1"]
