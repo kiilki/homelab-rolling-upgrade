@@ -131,6 +131,22 @@ def test_mutator_live_operations_and_state_updates() -> None:
     assert api.rebooted_nodes == ["pve-calc"]
 
 
+def test_mutator_start_and_shutdown_are_idempotent_for_onboot_guests() -> None:
+    api = build_writable_mock_proxmox_api()
+    read_client = ReadOnlyProxmoxClient(api=api)
+    mutator = ProxmoxMutator(read_client=read_client, sleep_fn=lambda _: None)
+
+    # LXC 201 is already running (e.g., Proxmox onboot=1 started it automatically on boot)
+    start_res = mutator.start_guest("pve02", GuestType.LXC, 201, dry_run=False)
+    assert start_res.startswith("ALREADY_RUNNING:")
+    assert api.started_vmids == []
+
+    # VM 102 is already stopped
+    stop_res = mutator.shutdown_guest("pve1", GuestType.QEMU, 102, dry_run=False)
+    assert stop_res.startswith("ALREADY_STOPPED:")
+    assert api.shutdown_vmids == []
+
+
 def test_mutator_raises_on_failed_task_exitstatus() -> None:
     api = build_writable_mock_proxmox_api(
         task_exit_overrides={"/nodes/pve1/qemu/101/migrate": "migration aborted: storage error"}

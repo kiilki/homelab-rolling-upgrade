@@ -240,6 +240,9 @@ class ProxmoxMutator:
         if dry_run:
             return f"DRYRUN:shutdown:{node}:{guest_type.value}/{vmid}"
 
+        if self._read_client.get_guest_status(node, guest_type, vmid) == GuestStatus.STOPPED:
+            return f"ALREADY_STOPPED:{node}:{guest_type.value}/{vmid}"
+
         node_api = self._api.nodes(node)
         resource = (
             node_api.qemu(vmid).status.shutdown
@@ -287,6 +290,9 @@ class ProxmoxMutator:
         """Start a QEMU VM or LXC container and confirm it reaches running state."""
         if dry_run:
             return f"DRYRUN:start:{node}:{guest_type.value}/{vmid}"
+
+        if self._read_client.get_guest_status(node, guest_type, vmid) == GuestStatus.RUNNING:
+            return f"ALREADY_RUNNING:{node}:{guest_type.value}/{vmid}"
 
         node_api = self._api.nodes(node)
         resource = (
