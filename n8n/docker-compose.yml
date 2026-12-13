@@ -16,6 +16,7 @@ services:
       - TZ=${TZ:-UTC}
       - N8N_SECURE_COOKIE=false
       - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - NODES_EXCLUDE=[]
       # Execution plane paths (mounted read-only/state volumes or via SSH node)
       - CLUSTER_UPGRADER_BIN=${CLUSTER_UPGRADER_BIN:-/opt/cluster-upgrader/.venv/bin/cluster-upgrader}
       - CLUSTER_UPGRADER_ENV_FILE=${CLUSTER_UPGRADER_ENV_FILE:-/config/proxmox.env}

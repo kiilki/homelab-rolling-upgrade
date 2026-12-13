@@ -262,13 +262,14 @@ You can run `cluster-upgrader` manually anytime **and/or** automate it through *
 
 ### 1. Install Native n8n on External Linux (Zorin OS / Ubuntu / Debian)
 
-Install Node.js 22 LTS and `n8n`:
+Install **Node.js 24 LTS** (required by n8n 2.50+) and `n8n` (allowing the native binaries `isolated-vm` and `sqlite3`):
 
 ```bash
-curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
-sudo apt-get install -y nodejs
-sudo npm install -g n8n
-n8n --version
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+sudo apt-get install -y nodejs build-essential
+sudo npm install -g n8n \
+  --allow-scripts=isolated-vm,sqlite3,@parcel/watcher,protobufjs,msgpackr-extract,ssh2,cpu-features
+which n8n && n8n --version
 ```
 
 ### 2. Create the Local n8n Environment File (Never Commit to Git)
@@ -276,8 +277,9 @@ n8n --version
 ```bash
 mkdir -p ~/.config/cluster-upgrader ~/.local/state/cluster-upgrader/runs
 cat <<'EOF' > ~/.config/cluster-upgrader/n8n.env
-# Allow n8n workflow expressions to read $env.* variables
+# Allow n8n workflow expressions to read $env.* variables and enable Execute Command (n8n 2.x)
 N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+NODES_EXCLUDE=[]
 N8N_HOST=127.0.0.1
 N8N_PORT=5678
 N8N_SECURE_COOKIE=false
@@ -314,7 +316,8 @@ chmod 600 ~/.config/cluster-upgrader/n8n.env
 
 ```bash
 mkdir -p ~/.config/systemd/user
-cat <<'EOF' > ~/.config/systemd/user/n8n.service
+N8N_BIN="$(which n8n)"
+cat <<EOF > ~/.config/systemd/user/n8n.service
 [Unit]
 Description=n8n workflow automation for cluster-upgrader
 After=network-online.target
@@ -322,7 +325,7 @@ After=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/cluster-upgrader/n8n.env
-ExecStart=/usr/bin/n8n start
+ExecStart=${N8N_BIN} start
 Restart=on-failure
 RestartSec=10
 

@@ -3,13 +3,13 @@
   "active": false,
   "nodes": [
     {
-      "id": "trigger-schedule-dryrun",
+      "id": "11111111-1111-4111-8111-111111111101",
       "name": "Weekly Schedule (Sat 18:00)",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [
-        180,
-        240
+        100,
+        120
       ],
       "parameters": {
         "rule": {
@@ -27,50 +27,50 @@
       }
     },
     {
-      "id": "trigger-manual-dryrun",
+      "id": "11111111-1111-4111-8111-111111111102",
       "name": "Manual Trigger",
       "type": "n8n-nodes-base.manualTrigger",
       "typeVersion": 1,
       "position": [
-        180,
-        420
+        100,
+        280
       ],
       "parameters": {}
     },
     {
-      "id": "exec-dryrun-cluster",
+      "id": "11111111-1111-4111-8111-111111111103",
       "name": "Run Cluster Dry-Run & Summarize",
       "type": "n8n-nodes-base.executeCommand",
       "typeVersion": 1,
       "position": [
-        440,
-        320
+        340,
+        200
       ],
       "parameters": {
         "command": "bash -c 'set -o pipefail; CLI=\"${CLUSTER_UPGRADER_BIN:-$HOME/homelab-rolling-upgrade/.venv/bin/cluster-upgrader}\"; ENV_FILE=\"${CLUSTER_UPGRADER_ENV_FILE:-$HOME/.config/cluster-upgrader/proxmox.env}\"; RUNS_DIR=\"${CLUSTER_UPGRADER_RUNS_DIR:-$HOME/.local/state/cluster-upgrader/runs}\"; ORDER=\"${CLUSTER_UPGRADER_ORDER:-pve4,pve02,pve-storage,pve1,pve-calc}\"; mkdir -p \"$RUNS_DIR\"; OUT=\"$RUNS_DIR/dryrun-$(date -u +%Y%m%dT%H%M%SZ).json\"; set +e; \"$CLI\" upgrade-cluster --order \"$ORDER\" --dry-run --json --env-file \"$ENV_FILE\" > \"$OUT\"; set -e; \"$CLI\" summarize --input \"$OUT\" --json'"
       }
     },
     {
-      "id": "code-parse-dryrun",
+      "id": "11111111-1111-4111-8111-111111111104",
       "name": "Parse Compact Summary",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        700,
-        320
+        580,
+        200
       ],
       "parameters": {
         "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nreturn [{\n  json: {\n    summary,\n    summary_json: JSON.stringify(summary, null, 2),\n    should_notify: Boolean(summary.updates_pending || summary.action_required),\n    action_required: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body: summary.fallback_body\n  }\n}];"
       }
     },
     {
-      "id": "if-updates-or-error",
+      "id": "11111111-1111-4111-8111-111111111105",
       "name": "Updates Pending or Action Required?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        940,
-        320
+        820,
+        200
       ],
       "parameters": {
         "conditions": {
@@ -95,13 +95,13 @@
       }
     },
     {
-      "id": "http-ollama-dryrun",
+      "id": "11111111-1111-4111-8111-111111111106",
       "name": "Ollama Summary (Fallback Safe)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1200,
-        240
+        340,
+        460
       ],
       "continueOnFail": true,
       "parameters": {
@@ -116,26 +116,26 @@
       }
     },
     {
-      "id": "code-compose-dryrun",
+      "id": "11111111-1111-4111-8111-111111111107",
       "name": "Compose Notification (With Fallback)",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1460,
-        240
+        580,
+        460
       ],
       "parameters": {
         "jsCode": "const parsed = $('Parse Compact Summary').first().json;\nconst ollamaResp = $input.first().json || {};\nconst ollamaText = ollamaResp?.message?.content?.trim();\nconst usedOllama = Boolean(ollamaText);\nconst body = usedOllama\n  ? ollamaText\n  : `[Ollama unavailable - deterministic fallback]\\n\\n${parsed.fallback_body}`;\n\nreturn [{\n  json: {\n    subject: parsed.notification_subject,\n    body,\n    action_required: parsed.action_required,\n    used_ollama: usedOllama\n  }\n}];"
       }
     },
     {
-      "id": "email-send-dryrun",
+      "id": "11111111-1111-4111-8111-111111111108",
       "name": "Send Email Digest",
       "type": "n8n-nodes-base.emailSend",
       "typeVersion": 2.1,
       "position": [
-        1740,
-        140
+        820,
+        380
       ],
       "parameters": {
         "fromEmail": "={{ $env.NOTIFY_EMAIL_FROM || 'upgrader@example.lan' }}",
@@ -146,13 +146,13 @@
       }
     },
     {
-      "id": "ha-push-dryrun",
+      "id": "11111111-1111-4111-8111-111111111109",
       "name": "Home Assistant Push Notification",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1740,
-        340
+        820,
+        540
       ],
       "continueOnFail": true,
       "parameters": {

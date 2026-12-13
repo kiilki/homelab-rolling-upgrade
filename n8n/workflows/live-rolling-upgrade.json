@@ -3,13 +3,13 @@
   "active": false,
   "nodes": [
     {
-      "id": "trigger-schedule-live",
+      "id": "22222222-2222-4222-8222-222222222201",
       "name": "Maintenance Window (Sun 03:00)",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [
-        140,
-        220
+        100,
+        120
       ],
       "parameters": {
         "rule": {
@@ -27,50 +27,50 @@
       }
     },
     {
-      "id": "trigger-manual-live",
+      "id": "22222222-2222-4222-8222-222222222202",
       "name": "Manual Trigger",
       "type": "n8n-nodes-base.manualTrigger",
       "typeVersion": 1,
       "position": [
-        140,
-        400
+        100,
+        280
       ],
       "parameters": {}
     },
     {
-      "id": "exec-preflight-live",
+      "id": "22222222-2222-4222-8222-222222222203",
       "name": "Run Preflight Safety Gate",
       "type": "n8n-nodes-base.executeCommand",
       "typeVersion": 1,
       "position": [
-        400,
-        300
+        340,
+        200
       ],
       "parameters": {
         "command": "bash -c 'set -o pipefail; CLI=\"${CLUSTER_UPGRADER_BIN:-$HOME/homelab-rolling-upgrade/.venv/bin/cluster-upgrader}\"; ENV_FILE=\"${CLUSTER_UPGRADER_ENV_FILE:-$HOME/.config/cluster-upgrader/proxmox.env}\"; RUNS_DIR=\"${CLUSTER_UPGRADER_RUNS_DIR:-$HOME/.local/state/cluster-upgrader/runs}\"; mkdir -p \"$RUNS_DIR\"; OUT=\"$RUNS_DIR/preflight-$(date -u +%Y%m%dT%H%M%SZ).json\"; set +e; \"$CLI\" preflight --json --env-file \"$ENV_FILE\" > \"$OUT\"; set -e; \"$CLI\" summarize --input \"$OUT\" --json'"
       }
     },
     {
-      "id": "code-parse-preflight",
+      "id": "22222222-2222-4222-8222-222222222204",
       "name": "Parse Preflight Result",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        640,
-        300
+        560,
+        200
       ],
       "parameters": {
         "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nreturn [{\n  json: {\n    summary,\n    summary_json: JSON.stringify(summary, null, 2),\n    preflight_ok: !summary.action_required,\n    action_required: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body: summary.fallback_body\n  }\n}];"
       }
     },
     {
-      "id": "if-preflight-passed",
+      "id": "22222222-2222-4222-8222-222222222205",
       "name": "Preflight Passed?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        880,
-        300
+        780,
+        200
       ],
       "parameters": {
         "conditions": {
@@ -95,39 +95,39 @@
       }
     },
     {
-      "id": "exec-live-upgrade",
+      "id": "22222222-2222-4222-8222-222222222206",
       "name": "Run Serial Live Upgrade (pve-calc Last)",
       "type": "n8n-nodes-base.executeCommand",
       "typeVersion": 1,
       "position": [
-        1140,
-        200
+        340,
+        420
       ],
       "parameters": {
         "command": "bash -c 'set -o pipefail; CLI=\"${CLUSTER_UPGRADER_BIN:-$HOME/homelab-rolling-upgrade/.venv/bin/cluster-upgrader}\"; ENV_FILE=\"${CLUSTER_UPGRADER_ENV_FILE:-$HOME/.config/cluster-upgrader/proxmox.env}\"; RUNS_DIR=\"${CLUSTER_UPGRADER_RUNS_DIR:-$HOME/.local/state/cluster-upgrader/runs}\"; ORDER=\"${CLUSTER_UPGRADER_ORDER:-pve4,pve02,pve-storage,pve1,pve-calc}\"; mkdir -p \"$RUNS_DIR\"; OUT=\"$RUNS_DIR/live-$(date -u +%Y%m%dT%H%M%SZ).json\"; set +e; \"$CLI\" upgrade-cluster --order \"$ORDER\" --no-dry-run --json --env-file \"$ENV_FILE\" > \"$OUT\"; set -e; \"$CLI\" summarize --input \"$OUT\" --json'"
       }
     },
     {
-      "id": "code-parse-live",
+      "id": "22222222-2222-4222-8222-222222222207",
       "name": "Parse Upgrade Summary",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1380,
-        200
+        560,
+        420
       ],
       "parameters": {
         "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nreturn [{\n  json: {\n    summary,\n    summary_json: JSON.stringify(summary, null, 2),\n    action_required: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body: summary.fallback_body\n  }\n}];"
       }
     },
     {
-      "id": "wait-ollama-boot",
+      "id": "22222222-2222-4222-8222-222222222208",
       "name": "Wait 45s for Ollama VM Boot (if pve-calc rebooted)",
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1.1,
       "position": [
-        1620,
-        200
+        780,
+        420
       ],
       "parameters": {
         "amount": 45,
@@ -135,13 +135,13 @@
       }
     },
     {
-      "id": "http-ollama-triage",
+      "id": "22222222-2222-4222-8222-222222222209",
       "name": "Ollama Triage & Summary (Fallback Safe)",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1860,
-        300
+        340,
+        660
       ],
       "continueOnFail": true,
       "parameters": {
@@ -156,26 +156,26 @@
       }
     },
     {
-      "id": "code-compose-live",
+      "id": "22222222-2222-4222-8222-222222222210",
       "name": "Compose Final Notification (With Fallback)",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        2120,
-        300
+        560,
+        660
       ],
       "parameters": {
         "jsCode": "const upstream = $('Parse Upgrade Summary').all().length > 0\n  ? $('Parse Upgrade Summary').first().json\n  : $('Parse Preflight Result').first().json;\nconst ollamaResp = $input.first().json || {};\nconst ollamaText = ollamaResp?.message?.content?.trim();\nconst usedOllama = Boolean(ollamaText);\nconst body = usedOllama\n  ? ollamaText\n  : `[Ollama unavailable - deterministic fallback]\\n\\n${upstream.fallback_body}`;\n\nreturn [{\n  json: {\n    subject: upstream.notification_subject,\n    body,\n    action_required: upstream.action_required,\n    used_ollama: usedOllama\n  }\n}];"
       }
     },
     {
-      "id": "email-send-live",
+      "id": "22222222-2222-4222-8222-222222222211",
       "name": "Send Email Report (Guaranteed Out-of-Band)",
       "type": "n8n-nodes-base.emailSend",
       "typeVersion": 2.1,
       "position": [
-        2400,
-        140
+        820,
+        560
       ],
       "parameters": {
         "fromEmail": "={{ $env.NOTIFY_EMAIL_FROM || 'upgrader@example.lan' }}",
@@ -186,13 +186,13 @@
       }
     },
     {
-      "id": "ha-push-live",
+      "id": "22222222-2222-4222-8222-222222222212",
       "name": "Home Assistant Mobile Push",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        2400,
-        300
+        820,
+        700
       ],
       "continueOnFail": true,
       "parameters": {
@@ -220,13 +220,13 @@
       }
     },
     {
-      "id": "if-action-required",
+      "id": "22222222-2222-4222-8222-222222222213",
       "name": "Action Required (Pin on HA Dashboard)?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
       "position": [
-        2400,
-        480
+        820,
+        840
       ],
       "parameters": {
         "conditions": {
@@ -251,13 +251,13 @@
       }
     },
     {
-      "id": "ha-persistent-alert",
+      "id": "22222222-2222-4222-8222-222222222214",
       "name": "Home Assistant Persistent Alert",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        2660,
-        480
+        1060,
+        840
       ],
       "continueOnFail": true,
       "parameters": {
