@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -28,6 +29,7 @@ from cluster_upgrader.preflight import evaluate_preflight
 from cluster_upgrader.proxmox_client import ProxmoxClientError, ReadOnlyProxmoxClient
 from cluster_upgrader.proxmox_mutator import ProxmoxMutator
 from cluster_upgrader.ssh_executor import SshHostExecutor
+from cluster_upgrader.summary import summarize_any_json
 
 app = typer.Typer(
     name="cluster-upgrader",
@@ -419,6 +421,42 @@ def upgrade_cluster_command(
 
     if report.status == UpgradeStatus.FAILED:
         raise typer.Exit(code=1)
+
+
+@app.command("summarize")
+def summarize_command(
+    input_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--input",
+            "-i",
+            help="Path to a cluster-upgrader JSON report file (reads stdin when omitted).",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit compact Pydantic JSON (for Ollama/n8n) instead of plain fallback text.",
+        ),
+    ] = False,
+) -> None:
+    """Compact any cluster-upgrader JSON report for Ollama triage and fallback notifications."""
+    try:
+        raw_text = (
+            input_file.expanduser().read_text(encoding="utf-8")
+            if input_file is not None
+            else sys.stdin.read()
+        )
+        summary = summarize_any_json(raw_text)
+    except (OSError, ValueError, ValidationError) as exc:
+        _emit_error("SummaryError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(summary.model_dump_json(indent=2))
+    else:
+        typer.echo(f"{summary.notification_subject}\n\n{summary.fallback_body}")
 
 
 if __name__ == "__main__":

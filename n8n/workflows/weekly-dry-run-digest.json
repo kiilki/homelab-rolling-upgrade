@@ -1,0 +1,279 @@
+{
+  "name": "Homelab Rolling Upgrade - Weekly Dry-Run Digest",
+  "active": false,
+  "nodes": [
+    {
+      "id": "trigger-schedule-dryrun",
+      "name": "Weekly Schedule (Sat 18:00)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        180,
+        240
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                6
+              ],
+              "triggerAtHour": 18,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "trigger-manual-dryrun",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        180,
+        420
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "exec-dryrun-cluster",
+      "name": "Run Cluster Dry-Run & Summarize",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        440,
+        320
+      ],
+      "parameters": {
+        "command": "bash -c 'set -o pipefail; CLI=\"${CLUSTER_UPGRADER_BIN:-$HOME/homelab-rolling-upgrade/.venv/bin/cluster-upgrader}\"; ENV_FILE=\"${CLUSTER_UPGRADER_ENV_FILE:-$HOME/.config/cluster-upgrader/proxmox.env}\"; RUNS_DIR=\"${CLUSTER_UPGRADER_RUNS_DIR:-$HOME/.local/state/cluster-upgrader/runs}\"; ORDER=\"${CLUSTER_UPGRADER_ORDER:-pve4,pve02,pve-storage,pve1,pve-calc}\"; mkdir -p \"$RUNS_DIR\"; OUT=\"$RUNS_DIR/dryrun-$(date -u +%Y%m%dT%H%M%SZ).json\"; set +e; \"$CLI\" upgrade-cluster --order \"$ORDER\" --dry-run --json --env-file \"$ENV_FILE\" > \"$OUT\"; set -e; \"$CLI\" summarize --input \"$OUT\" --json'"
+      }
+    },
+    {
+      "id": "code-parse-dryrun",
+      "name": "Parse Compact Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        320
+      ],
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nreturn [{\n  json: {\n    summary,\n    summary_json: JSON.stringify(summary, null, 2),\n    should_notify: Boolean(summary.updates_pending || summary.action_required),\n    action_required: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body: summary.fallback_body\n  }\n}];"
+      }
+    },
+    {
+      "id": "if-updates-or-error",
+      "name": "Updates Pending or Action Required?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        940,
+        320
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-notify",
+              "leftValue": "={{ $json.should_notify }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "http-ollama-dryrun",
+      "name": "Ollama Summary (Fallback Safe)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        240
+      ],
+      "continueOnFail": true,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.OLLAMA_BASE_URL || 'http://ollama.example.lan:11434') + '/api/chat' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL || 'llama3.1:8b', stream: false, messages: [{ role: 'system', content: 'You are a concise homelab infrastructure operations assistant summarizing deterministic JSON reports produced by cluster-upgrader (Proxmox VE + Ceph + K3s). Base every statement strictly on the provided JSON. Never invent hostnames, VM IDs, package names, or shell commands. Keep the response under 200 words in three short sections: 1. Outcome, 2. Node Summary, 3. Operator Action.' }, { role: 'user', content: 'Summarize this cluster-upgrader compact JSON report:\\n\\n' + $json.summary_json }] }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      }
+    },
+    {
+      "id": "code-compose-dryrun",
+      "name": "Compose Notification (With Fallback)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1460,
+        240
+      ],
+      "parameters": {
+        "jsCode": "const parsed = $('Parse Compact Summary').first().json;\nconst ollamaResp = $input.first().json || {};\nconst ollamaText = ollamaResp?.message?.content?.trim();\nconst usedOllama = Boolean(ollamaText);\nconst body = usedOllama\n  ? ollamaText\n  : `[Ollama unavailable - deterministic fallback]\\n\\n${parsed.fallback_body}`;\n\nreturn [{\n  json: {\n    subject: parsed.notification_subject,\n    body,\n    action_required: parsed.action_required,\n    used_ollama: usedOllama\n  }\n}];"
+      }
+    },
+    {
+      "id": "email-send-dryrun",
+      "name": "Send Email Digest",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1740,
+        140
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.NOTIFY_EMAIL_FROM || 'upgrader@example.lan' }}",
+        "toEmail": "={{ $env.NOTIFY_EMAIL_TO || 'admin@example.lan' }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.body }}"
+      }
+    },
+    {
+      "id": "ha-push-dryrun",
+      "name": "Home Assistant Push Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1740,
+        340
+      ],
+      "continueOnFail": true,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.HA_BASE_URL || 'http://homeassistant.example.lan:8123') + '/api/services/notify/' + ($env.HA_NOTIFY_SERVICE || 'notify') }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + ($env.HA_LONG_LIVED_TOKEN || '') }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ title: $json.subject, message: $json.body }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Weekly Schedule (Sat 18:00)": {
+      "main": [
+        [
+          {
+            "node": "Run Cluster Dry-Run & Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Run Cluster Dry-Run & Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Cluster Dry-Run & Summarize": {
+      "main": [
+        [
+          {
+            "node": "Parse Compact Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Compact Summary": {
+      "main": [
+        [
+          {
+            "node": "Updates Pending or Action Required?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Updates Pending or Action Required?": {
+      "main": [
+        [
+          {
+            "node": "Ollama Summary (Fallback Safe)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Ollama Summary (Fallback Safe)": {
+      "main": [
+        [
+          {
+            "node": "Compose Notification (With Fallback)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose Notification (With Fallback)": {
+      "main": [
+        [
+          {
+            "node": "Send Email Digest",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Home Assistant Push Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "homelab"
+    },
+    {
+      "name": "cluster-upgrader"
+    }
+  ]
+}

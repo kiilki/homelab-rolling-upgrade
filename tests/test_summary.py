@@ -1,0 +1,229 @@
+"""Unit tests for report compaction, fallback alerts, and the `summarize` CLI command."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from cluster_upgrader import cli
+from cluster_upgrader.models import (
+    CliErrorReport,
+    ClusterUpgradeReport,
+    CompactUpgradeSummary,
+    FailureDiagnostics,
+    GuestType,
+    MigratedGuestRecord,
+    NodeUpgradeReport,
+    StepStatus,
+    UpgradeStatus,
+    UpgradeStepRecord,
+)
+from cluster_upgrader.preflight import evaluate_preflight
+from cluster_upgrader.proxmox_client import ReadOnlyProxmoxClient
+from cluster_upgrader.summary import summarize_any_json
+from tests.conftest import build_healthy_ceph_status, build_mock_proxmox_api
+
+runner = CliRunner()
+
+
+def _sample_succeeded_node_report(
+    node: str = "pve4",
+    *,
+    dry_run: bool = False,
+    packages: list[str] | None = None,
+) -> NodeUpgradeReport:
+    t0 = datetime(2026, 12, 12, 22, 25, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(seconds=120)
+    pkg_list = (
+        packages
+        if packages is not None
+        else [
+            "base-files",
+            "libdbus-1-3",
+            "libssl3t64",
+            "proxmox-kernel-7.0",
+            "proxmox-kernel-7.0.14-33-pve-signed",
+            "pve-manager",
+            "zstd",
+        ]
+    )
+    return NodeUpgradeReport(
+        node=node,
+        dry_run=dry_run,
+        status=UpgradeStatus.DRY_RUN if dry_run else UpgradeStatus.SUCCEEDED,
+        preflight_passed=True,
+        steps=[
+            UpgradeStepRecord(
+                step="inspect_host_upgrade",
+                status=StepStatus.OK,
+                started_at=t0,
+                finished_at=t0 + timedelta(seconds=5),
+                message="Inspected",
+                details={
+                    "pve_installed_version": "9.2.31",
+                    "pve_candidate_version": "9.3.1",
+                    "running_kernel": "7.0.14-26-pve",
+                    "latest_installed_kernel": "7.0.14-30-pve",
+                    "upgradable_packages": pkg_list,
+                    "reboot_required": True,
+                },
+            ),
+            UpgradeStepRecord(
+                step="rebalance_and_uncordon_k3s",
+                status=StepStatus.OK,
+                started_at=t1 - timedelta(seconds=10),
+                finished_at=t1,
+                message="Done",
+            ),
+        ],
+        migrated_guests=[
+            MigratedGuestRecord(
+                vmid=111,
+                name="K8s-node-3",
+                guest_type=GuestType.QEMU,
+                home_node=node,
+                current_node=node,
+                k3s_node_name="k8s-node-3",
+                rebalanced_back=True,
+            )
+        ],
+        restarted_vmids=[101, 107],
+        skipped_stopped_vmids=[],
+    )
+
+
+def test_summarize_succeeded_node_compacts_packages_and_formats_fallback() -> None:
+    report = _sample_succeeded_node_report("pve4", dry_run=False)
+    summary = summarize_any_json(report.model_dump_json())
+
+    assert summary.scope == "node"
+    assert summary.status == "succeeded"
+    assert summary.action_required is False
+    assert summary.updates_pending is True
+    assert summary.total_duration_seconds == 120.0
+    assert len(summary.nodes) == 1
+
+    node = summary.nodes[0]
+    assert node.pve_version_change == "9.2.31 -> 9.3.1"
+    assert node.kernel_change == "7.0.14-26-pve -> proxmox-kernel-7.0.14-33-pve-signed"
+    assert node.upgradable_package_count == 7
+    # Library noise (libdbus, libssl, zstd) is filtered out for Ollama efficiency
+    assert "pve-manager" in node.key_packages
+    assert "base-files" in node.key_packages
+    assert "libdbus-1-3" not in node.key_packages
+    assert "zstd" not in node.key_packages
+    assert "SUCCEEDED" in summary.notification_subject
+    assert "pve4: SUCCEEDED" in summary.fallback_body
+
+
+def test_summarize_halted_cluster_preserves_full_operator_diagnostics() -> None:
+    diag = FailureDiagnostics(
+        failed_step="host_reboot_and_recovery",
+        error_type="SshExecutorError",
+        error_message="Timed out waiting for 198.51.100.11 to reboot",
+        snapshot_path="/var/lib/cluster-upgrader/snapshots/abc-pve1.json",
+        migrated_guests=[
+            MigratedGuestRecord(
+                vmid=108,
+                name="K8s-node-1",
+                guest_type=GuestType.QEMU,
+                home_node="pve1",
+                current_node="pve4",
+                k3s_node_name="k8s-node-1",
+                rebalanced_back=False,
+            )
+        ],
+        cordoned_k3s_nodes=["k8s-node-1"],
+        ceph_noout_active=True,
+        operator_guidance=[
+            "Upgrade halted immediately at step 'host_reboot_and_recovery' on node 'pve1'.",
+            "Run 'ceph osd unset noout' once OSDs are healthy.",
+        ],
+    )
+    failed_node = NodeUpgradeReport(
+        node="pve1",
+        dry_run=False,
+        status=UpgradeStatus.FAILED,
+        preflight_passed=True,
+        diagnostics=diag,
+    )
+    cluster_report = ClusterUpgradeReport(
+        dry_run=False,
+        status=UpgradeStatus.FAILED,
+        planned_order=["pve4", "pve1", "pve-calc"],
+        node_reports=[_sample_succeeded_node_report("pve4"), failed_node],
+        halted_on_node="pve1",
+        diagnostics=diag,
+    )
+
+    summary = summarize_any_json(cluster_report.model_dump_json())
+
+    assert summary.scope == "cluster"
+    assert summary.action_required is True
+    assert summary.halted_on_node == "pve1"
+    assert "ACTION REQUIRED" in summary.notification_subject
+    assert "pve1" in summary.notification_subject
+    assert "Ceph noout active: True" in summary.fallback_body
+    assert "Cordoned K3s nodes: k8s-node-1" in summary.fallback_body
+    assert "K8s-node-1(108) on pve4" in summary.fallback_body
+    assert "/var/lib/cluster-upgrader/snapshots/abc-pve1.json" in summary.fallback_body
+
+
+def test_summarize_preflight_blocked_and_cli_error() -> None:
+    degraded = build_healthy_ceph_status(
+        status="HEALTH_WARN",
+        num_pgs=64,
+        pgs_by_state=[
+            {"state_name": "active+clean", "count": 60},
+            {"state_name": "active+undersized+degraded", "count": 4},
+        ],
+    )
+    discovery = ReadOnlyProxmoxClient(api=build_mock_proxmox_api(ceph_status=degraded)).discover_cluster()
+    preflight = evaluate_preflight(discovery)
+
+    pf_summary = summarize_any_json(preflight.model_dump_json())
+    assert pf_summary.scope == "preflight"
+    assert pf_summary.action_required is True
+    assert pf_summary.status == "blocked"
+    assert "ceph_health" in pf_summary.fallback_body
+
+    err_report = CliErrorReport(error_type="ProxmoxClientError", message="401 Unauthorized")
+    err_summary = summarize_any_json(err_report.model_dump_json())
+    assert err_summary.scope == "error"
+    assert err_summary.action_required is True
+    assert "401 Unauthorized" in err_summary.fallback_body
+
+
+def test_summarize_rejects_invalid_or_unknown_json() -> None:
+    with pytest.raises(ValueError, match="valid JSON"):
+        summarize_any_json("{not json")
+    with pytest.raises(ValueError, match="Unrecognized"):
+        summarize_any_json('{"hello": "world"}')
+
+
+def test_cli_summarize_from_file_and_stdin(tmp_path: Path) -> None:
+    report = _sample_succeeded_node_report("pve4", dry_run=True)
+    report_file = tmp_path / "pve4-dryrun.json"
+    report_file.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+
+    # --json from file
+    res_json = runner.invoke(cli.app, ["summarize", "--input", str(report_file), "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    parsed = CompactUpgradeSummary.model_validate_json(res_json.stdout)
+    assert parsed.dry_run is True
+    assert parsed.updates_pending is True
+
+    # plain text from stdin
+    res_text = runner.invoke(cli.app, ["summarize"], input=report.model_dump_json())
+    assert res_text.exit_code == 0, res_text.output
+    assert "[cluster-upgrader] Dry-Run: Updates pending" in res_text.stdout
+    assert "pve4: DRY_RUN" in res_text.stdout
+
+    # invalid input exits 2 with CliErrorReport JSON
+    res_bad = runner.invoke(cli.app, ["summarize", "--json"], input="not-json")
+    assert res_bad.exit_code == 2
+    err = CliErrorReport.model_validate_json(res_bad.stdout)
+    assert err.error_type == "SummaryError"

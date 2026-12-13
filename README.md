@@ -204,46 +204,150 @@ $CLI upgrade-cluster \
 
 ### 3. Live Serial Execution (`--no-dry-run`)
 
-Start with a single non-critical node to validate the full workflow end-to-end:
+Start with a single non-critical node to validate the full workflow end-to-end. Add **`-v` / `--verbose`** to stream live timestamped progress to `stderr` while keeping `stdout` pure JSON:
 
 ```bash
 $CLI upgrade-node \
   --node pve4 \
   --no-dry-run \
-  --json \
-  --snapshot-dir ~/.local/state/cluster-upgrader/snapshots \
-  --env-file "$ENV_FILE"
+  --json -v \
+  --env-file "$ENV_FILE" | tee ~/pve4-upgrade.json
 ```
 
-Then run a serial rolling upgrade across the cluster:
+Then run a serial rolling upgrade across the cluster (placing the Ollama GPU host last):
 
 ```bash
 $CLI upgrade-cluster \
-  --order pve4,pve02,pve1,pve-storage,pve-calc \
+  --order pve4,pve02,pve-storage,pve1,pve-calc \
   --no-dry-run \
-  --json \
-  --snapshot-dir ~/.local/state/cluster-upgrader/snapshots \
-  --env-file "$ENV_FILE"
+  --json -v \
+  --env-file "$ENV_FILE" | tee ~/cluster-upgrade.json
+```
+
+Generate a compact Ollama-ready summary or plain-text digest from any saved JSON report:
+
+```bash
+$CLI summarize --input ~/cluster-upgrade.json         # human-readable digest
+$CLI summarize --input ~/cluster-upgrade.json --json  # compact JSON for Ollama/n8n
 ```
 
 Useful flags:
+- `-v` / `--verbose` — stream live step-by-step progress to `stderr` (leaves `--json` on `stdout` untouched).
 - `--skip-nodes pve1` — skip specific nodes during a cluster run.
 - `--no-rebalance-back` — leave live-migrated guests on their healthy peer node instead of migrating them back to their home node after recovery.
 - `--force-reboot` — reboot even if no new kernel or `/var/run/reboot-required` flag is detected.
 
 ---
 
-## Exit Codes & n8n Integration
+## Exit Codes
 
 | Exit Code | Meaning | JSON Output Model |
 | :--- | :--- | :--- |
-| `0` | Success (`discover`, `preflight` passed, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, or `ClusterUpgradeReport` |
+| `0` | Success (`discover`, `preflight` passed, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, or `CompactUpgradeSummary` |
 | `1` | Blocked by a preflight safety gate or halted mid-upgrade (`status: "failed"`) | `PreflightReport` or upgrade report with `diagnostics` |
-| `2` | Configuration validation error or fatal API connectivity/auth error | `CliErrorReport` |
+| `2` | Configuration validation error, summary parse error, or fatal API connectivity/auth error | `CliErrorReport` |
 
-### n8n Workflow Tips
-- Invoke the CLI via an n8n **Execute Command** node with `--json` and parse stdout as JSON.
-- Place your **Ollama GPU host** (e.g., `pve-calc`) last in `--order`, and add a fallback notification branch in n8n: if Ollama is unreachable (for instance, if `pve-calc` failed recovery), send the raw `diagnostics` JSON directly via email/Telegram/Discord/ntfy so alerts are never dropped.
+---
+
+## Optional: n8n + Ollama Automation (Home Assistant & Email)
+
+You can run `cluster-upgrader` manually anytime **and/or** automate it through **n8n** on your external Linux device (e.g., Zorin OS on `kiilki-iMac`) with local **Ollama** summaries and dual notifications to **Home Assistant** and **Email (SMTP)**.
+
+- **Native Node.js (`systemd`) is recommended on Zorin OS** so n8n's **Execute Command** node calls your existing `.venv/bin/cluster-upgrader`, `kubectl`, and `~/.ssh/cluster_upgrader_ed25519` directly with minimal RAM overhead.
+- An optional `n8n/docker-compose.yml` is also included if you later move n8n to a dedicated Docker host.
+- **Resilience design:**
+  - `pve-calc` (Ollama) is placed last in `CLUSTER_UPGRADER_ORDER` so Ollama stays online during the first nodes.
+  - Every Ollama HTTP node has `continueOnFail: true` and a 30s timeout — if Ollama is unreachable, n8n falls back to the deterministic `fallback_body` from `cluster-upgrader summarize`.
+  - **Email (SMTP)** and **Home Assistant** run in parallel with `continueOnFail: true` on Home Assistant — even if `pve1` (Home Assistant) and `pve-calc` (Ollama) are both down during a failure, your Email alert is still delivered.
+
+### 1. Install Native n8n on External Linux (Zorin OS / Ubuntu / Debian)
+
+Install Node.js 22 LTS and `n8n`:
+
+```bash
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt-get install -y nodejs
+sudo npm install -g n8n
+n8n --version
+```
+
+### 2. Create the Local n8n Environment File (Never Commit to Git)
+
+```bash
+mkdir -p ~/.config/cluster-upgrader ~/.local/state/cluster-upgrader/runs
+cat <<'EOF' > ~/.config/cluster-upgrader/n8n.env
+# Allow n8n workflow expressions to read $env.* variables
+N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+N8N_HOST=127.0.0.1
+N8N_PORT=5678
+N8N_SECURE_COOKIE=false
+GENERIC_TIMEZONE=Europe/Helsinki
+TZ=Europe/Helsinki
+
+# cluster-upgrader paths & serial order (Ollama host last)
+CLUSTER_UPGRADER_BIN=/home/<your-user>/homelab-rolling-upgrade/.venv/bin/cluster-upgrader
+CLUSTER_UPGRADER_ENV_FILE=/home/<your-user>/.config/cluster-upgrader/proxmox.env
+CLUSTER_UPGRADER_RUNS_DIR=/home/<your-user>/.local/state/cluster-upgrader/runs
+CLUSTER_UPGRADER_ORDER=pve4,pve02,pve-storage,pve1,pve-calc
+
+# Local Ollama API (GPU host)
+OLLAMA_BASE_URL=http://<ollama-vm-ip>:11434
+OLLAMA_MODEL=llama3.1:8b
+
+# Home Assistant notifications
+HA_BASE_URL=http://<home-assistant-ip>:8123
+HA_NOTIFY_SERVICE=mobile_app_<your_phone>
+HA_LONG_LIVED_TOKEN=<your-ha-long-lived-access-token>
+
+# Email addresses (configure matching SMTP credentials inside n8n UI)
+NOTIFY_EMAIL_FROM=upgrader@example.lan
+NOTIFY_EMAIL_TO=you@example.com
+EOF
+chmod 600 ~/.config/cluster-upgrader/n8n.env
+```
+
+> **Finding your Home Assistant values:**
+> - **Long-Lived Access Token:** Home Assistant UI → click your user profile (bottom-left) → **Security** tab → **Long-Lived Access Tokens → Create Token**.
+> - **`HA_NOTIFY_SERVICE`:** Home Assistant UI → **Developer Tools → Actions (Services)** → search `notify.` (e.g., for `notify.mobile_app_pixel`, set `HA_NOTIFY_SERVICE=mobile_app_pixel`).
+
+### 3. Run n8n as a Lightweight `systemd` User Service
+
+```bash
+mkdir -p ~/.config/systemd/user
+cat <<'EOF' > ~/.config/systemd/user/n8n.service
+[Unit]
+Description=n8n workflow automation for cluster-upgrader
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/cluster-upgrader/n8n.env
+ExecStart=/usr/bin/n8n start
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+EOF
+
+systemctl --user daemon-reload
+systemctl --user enable --now n8n.service
+systemctl --user status n8n.service
+```
+
+> **On-demand vs. 24/7 on Zorin OS:**
+> - **On-demand:** Boot the iMac whenever you want to check or run upgrades, open `http://127.0.0.1:5678`, and click **Test workflow** / **Execute Workflow**.
+> - **Scheduled overnight runs (24/7):** Set **Zorin Settings → Power → Automatic Suspend = Off** (screen blanking can remain on) and run `sudo loginctl enable-linger "$USER"` so `n8n.service` starts automatically at boot even without desktop login.
+
+### 4. Import Workflows & Configure SMTP in n8n UI
+
+1. Open `http://127.0.0.1:5678` in your browser and complete initial local owner setup.
+2. Under **Credentials → Add Credential → SMTP**, configure your SMTP server (e.g., Gmail App Password, Fastmail, or local SMTP relay).
+3. Import both workflows from this repo (**Workflows → Import from File**):
+   - [n8n/workflows/weekly-dry-run-digest.json](n8n/workflows/weekly-dry-run-digest.json) — scheduled weekly dry-run check → Ollama summary → Email + Home Assistant push (silent when all nodes are `up_to_date`).
+   - [n8n/workflows/live-rolling-upgrade.json](n8n/workflows/live-rolling-upgrade.json) — preflight gate → live serial upgrade → wait 45s for Ollama → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure.
+4. Open each imported workflow, select your saved **SMTP** credential in the **Send Email** node, and save.
+5. **Test safely first:** Run **Weekly Dry-Run Digest** manually via the **Manual Trigger** button to verify `cluster-upgrader`, Ollama, Email, and Home Assistant notifications end-to-end before activating any live schedule. *(Both workflows import as inactive by default.)*
 
 ---
 

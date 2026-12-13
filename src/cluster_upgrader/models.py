@@ -8,7 +8,7 @@ import tempfile
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -562,3 +562,43 @@ class ClusterUpgradeReport(BaseModel):
     node_reports: list[NodeUpgradeReport] = Field(default_factory=list)
     halted_on_node: str | None = None
     diagnostics: FailureDiagnostics | None = None
+
+
+class CompactNodeSummary(BaseModel):
+    """Token-efficient per-node summary designed for local Ollama triage."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    node: str
+    status: str
+    duration_seconds: float = Field(default=0.0, ge=0.0)
+    pve_version_change: str | None = None
+    kernel_change: str | None = None
+    upgradable_package_count: int = Field(default=0, ge=0)
+    key_packages: list[str] = Field(default_factory=list)
+    reboot_required: bool = False
+    migrated_guests: list[str] = Field(default_factory=list)
+    restarted_vmids: list[int] = Field(default_factory=list)
+    skipped_stopped_vmids: list[int] = Field(default_factory=list)
+    failed_step: str | None = None
+    error_message: str | None = None
+
+
+class CompactUpgradeSummary(BaseModel):
+    """Compact JSON and deterministic fallback notification payload for n8n/Ollama."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    scope: Literal["node", "cluster", "preflight", "error"]
+    dry_run: bool
+    status: str
+    updates_pending: bool = False
+    action_required: bool = False
+    total_duration_seconds: float = Field(default=0.0, ge=0.0)
+    planned_order: list[str] = Field(default_factory=list)
+    nodes: list[CompactNodeSummary] = Field(default_factory=list)
+    halted_on_node: str | None = None
+    diagnostics: FailureDiagnostics | None = None
+    notification_subject: str
+    fallback_body: str

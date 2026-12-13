@@ -1,0 +1,40 @@
+# Optional Docker Compose reference for running n8n on a dedicated Linux host
+# (For a lightweight Zorin OS desktop like an iMac, native Node.js + systemd is
+# recommended in README.md so Execute Command accesses your .venv directly.)
+#
+# Copy required environment variables into a local .env file (never commit secrets).
+
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:stable
+    container_name: n8n-cluster-upgrader
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5678:5678"
+    environment:
+      - GENERIC_TIMEZONE=${GENERIC_TIMEZONE:-UTC}
+      - TZ=${TZ:-UTC}
+      - N8N_SECURE_COOKIE=false
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      # Execution plane paths (mounted read-only/state volumes or via SSH node)
+      - CLUSTER_UPGRADER_BIN=${CLUSTER_UPGRADER_BIN:-/opt/cluster-upgrader/.venv/bin/cluster-upgrader}
+      - CLUSTER_UPGRADER_ENV_FILE=${CLUSTER_UPGRADER_ENV_FILE:-/config/proxmox.env}
+      - CLUSTER_UPGRADER_RUNS_DIR=${CLUSTER_UPGRADER_RUNS_DIR:-/state/runs}
+      - CLUSTER_UPGRADER_ORDER=${CLUSTER_UPGRADER_ORDER:-pve4,pve02,pve-storage,pve1,pve-calc}
+      # Local Ollama (GPU host)
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama.example.lan:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:8b}
+      # Home Assistant notifications
+      - HA_BASE_URL=${HA_BASE_URL:-http://homeassistant.example.lan:8123}
+      - HA_NOTIFY_SERVICE=${HA_NOTIFY_SERVICE:-notify}
+      - HA_LONG_LIVED_TOKEN=${HA_LONG_LIVED_TOKEN:-replace-with-ha-token}
+      # Email notifications (configure matching SMTP credential in n8n UI)
+      - NOTIFY_EMAIL_FROM=${NOTIFY_EMAIL_FROM:-upgrader@example.lan}
+      - NOTIFY_EMAIL_TO=${NOTIFY_EMAIL_TO:-admin@example.lan}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ${HOME}/.config/cluster-upgrader:/config:ro
+      - ${HOME}/.local/state/cluster-upgrader:/state
+
+volumes:
+  n8n_data:
