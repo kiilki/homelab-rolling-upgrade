@@ -24,7 +24,7 @@ services:
       - CLUSTER_UPGRADER_ORDER=${CLUSTER_UPGRADER_ORDER:-pve4,pve02,pve-storage,pve1,pve-calc}
       # Local Ollama (GPU host)
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://ollama.example.lan:11434}
-      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:8b}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3.1:latest}
       # Home Assistant notifications
       - HA_BASE_URL=${HA_BASE_URL:-http://homeassistant.example.lan:8123}
       - HA_NOTIFY_SERVICE=${HA_NOTIFY_SERVICE:-notify}

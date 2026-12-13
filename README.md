@@ -12,7 +12,7 @@ Deterministic Python CLI for safe, serial, zero-downtime rolling upgrades across
 1. **Serial execution only:** Strictly one Proxmox VE node at a time.
 2. **Ceph quorum & health gate:** Requires cluster quorum, `HEALTH_OK`, and 100% `active+clean` PGs (scrubbing allowed) before starting and before advancing. Brackets host reboots with Ceph `noout`.
 3. **Active backup lock:** Aborts immediately if any `vzdump` backup task is running.
-4. **Hardware passthrough & pinned guests:** Dynamically detects `hostpci*` (GPU), `usb*` (e.g., Zigbee dongles), `no-migrate`, and LXC guests for clean shutdown/restart instead of live migration. Skips/aborts any host with a running `critical-pinned` guest.
+4. **Hardware passthrough, CPU compatibility & pinned guests:** Dynamically detects `hostpci*` (GPU), `usb*` (e.g., Zigbee dongles), `no-migrate`, and LXC guests for clean shutdown/restart instead of live migration. Matches CPU vendors (`amd` vs. `intel`) automatically for `cpu: host` VMs during live migration, and skips/aborts any host with a running `critical-pinned` guest.
 5. **Pre-upgrade power-state snapshots:** Persists every guest's power state (`running` vs. `stopped`) and home node before evacuation, and restarts **only** guests that were `running` beforehand.
 6. **K3s drain & uncordon:** Runs `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data --timeout=300s` before moving/rebooting a K3s guest and `kubectl uncordon` only after post-recovery health verification passes.
 7. **Non-interactive OS upgrades:** Always runs `apt-get dist-upgrade` with `DEBIAN_FRONTEND=noninteractive`, `--force-confdef`, and `--force-confold`.
@@ -109,17 +109,18 @@ done
 
 ### 5. Set Up K3s `kubeconfig`
 
-Copy `/etc/rancher/k3s/k3s.yaml` from a K3s server node to the external Linux device:
+Copy `/etc/rancher/k3s/k3s.yaml` from a K3s server node to the external Linux device. Because `root` SSH password login is typically disabled on Linux VMs, copy via your regular (non-root) SSH user with `sudo` (or push via `scp` from the K3s VM console):
 
 ```bash
 mkdir -p ~/.config/cluster-upgrader ~/.local/state/cluster-upgrader/snapshots
-scp root@<k3s-server-ip>:/etc/rancher/k3s/k3s.yaml ~/.config/cluster-upgrader/k3s.yaml
+ssh -t <k3s-user>@<k3s-server-ip> "sudo cat /etc/rancher/k3s/k3s.yaml" > ~/.config/cluster-upgrader/k3s.yaml
 chmod 600 ~/.config/cluster-upgrader/k3s.yaml
 ```
 
-Edit `~/.config/cluster-upgrader/k3s.yaml` and replace `https://127.0.0.1:6443` with `https://<k3s-server-ip-or-vip>:6443`, then verify:
+Replace `127.0.0.1` with your K3s server IP (keeping the `https://` prefix!), then verify:
 
 ```bash
+sed -i 's|https://127\.0\.0\.1:6443|https://<k3s-server-ip-or-vip>:6443|' ~/.config/cluster-upgrader/k3s.yaml
 kubectl --kubeconfig ~/.config/cluster-upgrader/k3s.yaml get nodes
 ```
 
@@ -163,7 +164,7 @@ K3S_READY_TIMEOUT_SECONDS=300
 CLUSTER_UPGRADER_SNAPSHOT_DIR=/home/<your-user>/.local/state/cluster-upgrader/snapshots
 ```
 
-> **Why `PROXMOX_HOSTS` matters:** When `cluster-upgrader` reboots the Proxmox node currently serving API requests, it automatically fails over to another healthy host listed in `PROXMOX_HOSTS` so status polling and Ceph `noout` cleanup never lose connectivity.
+> **Why `PROXMOX_HOSTS` matters:** When `cluster-upgrader` reboots the Proxmox node currently serving API requests, it automatically fails over to another healthy host listed in `PROXMOX_HOSTS` so status polling and Ceph `noout` cleanup never lose connectivity. Separate hosts with **commas** (no spaces); repeating `PROXMOX_HOST` inside `PROXMOX_HOSTS` is safe (deduplicated automatically).
 
 ---
 
@@ -257,7 +258,7 @@ You can run `cluster-upgrader` manually anytime **and/or** automate it through *
 - An optional `n8n/docker-compose.yml` is also included if you later move n8n to a dedicated Docker host.
 - **Resilience design:**
   - `pve-calc` (Ollama) is placed last in `CLUSTER_UPGRADER_ORDER` so Ollama stays online during the first nodes.
-  - Every Ollama HTTP node has `continueOnFail: true` and a 30s timeout — if Ollama is unreachable, n8n falls back to the deterministic `fallback_body` from `cluster-upgrader summarize`.
+  - Every Ollama HTTP node has `continueOnFail: true`, a 120s timeout (for cold VRAM loads), and bounded generation options (`num_ctx: 2048`, `num_predict: 300`) — if Ollama is unreachable, n8n falls back to the deterministic `fallback_body` from `cluster-upgrader summarize`.
   - **Email (SMTP)** and **Home Assistant** run in parallel with `continueOnFail: true` on Home Assistant — even if `pve1` (Home Assistant) and `pve-calc` (Ollama) are both down during a failure, your Email alert is still delivered.
 
 ### 1. Install Native n8n on External Linux (Zorin OS / Ubuntu / Debian)
@@ -292,25 +293,31 @@ CLUSTER_UPGRADER_ENV_FILE=/home/<your-user>/.config/cluster-upgrader/proxmox.env
 CLUSTER_UPGRADER_RUNS_DIR=/home/<your-user>/.local/state/cluster-upgrader/runs
 CLUSTER_UPGRADER_ORDER=pve4,pve02,pve-storage,pve1,pve-calc
 
-# Local Ollama API (GPU host)
+# Local Ollama API (GPU host — use exact tag from `ollama list`)
 OLLAMA_BASE_URL=http://<ollama-vm-ip>:11434
-OLLAMA_MODEL=llama3.1:8b
+OLLAMA_MODEL=llama3.1:latest
 
-# Home Assistant notifications
-HA_BASE_URL=http://<home-assistant-ip>:8123
+# Home Assistant notifications (no spaces around '='; omit ':8123' if behind HTTPS reverse proxy)
+HA_BASE_URL=https://<home-assistant-host>
 HA_NOTIFY_SERVICE=mobile_app_<your_phone>
 HA_LONG_LIVED_TOKEN=<your-ha-long-lived-access-token>
 
-# Email addresses (configure matching SMTP credentials inside n8n UI)
-NOTIFY_EMAIL_FROM=upgrader@example.lan
+# Email addresses (use the same authenticated address as your SMTP provider; no local SMTP server required)
+NOTIFY_EMAIL_FROM=you@example.com
 NOTIFY_EMAIL_TO=you@example.com
 EOF
 chmod 600 ~/.config/cluster-upgrader/n8n.env
 ```
 
-> **Finding your Home Assistant values:**
-> - **Long-Lived Access Token:** Home Assistant UI → click your user profile (bottom-left) → **Security** tab → **Long-Lived Access Tokens → Create Token**.
-> - **`HA_NOTIFY_SERVICE`:** Home Assistant UI → **Developer Tools → Actions (Services)** → search `notify.` (e.g., for `notify.mobile_app_pixel`, set `HA_NOTIFY_SERVICE=mobile_app_pixel`).
+> **Finding your Home Assistant values (no spaces around `=` in `.env`):**
+> - **Long-Lived Access Token:** Home Assistant UI → user profile (bottom-left) → **Security** → **Long-Lived Access Tokens → Create Token**.
+> - **Verify URL & list exact `HA_NOTIFY_SERVICE` names from the CLI:**
+>   ```bash
+>   source ~/.config/cluster-upgrader/n8n.env
+>   curl -sS -H "Authorization: Bearer $HA_LONG_LIVED_TOKEN" "$HA_BASE_URL/api/services" \
+>     | python3 -c 'import sys, json; data = json.load(sys.stdin); print("\n".join(sorted(next(d["services"] for d in data if d["domain"] == "notify").keys())))'
+>   ```
+>   Use the exact `mobile_app_...` line printed for your phone (or `persistent_notification` if no mobile app is registered).
 
 ### 3. Run n8n as a Lightweight `systemd` User Service
 
@@ -344,13 +351,32 @@ systemctl --user status n8n.service
 
 ### 4. Import Workflows & Configure SMTP in n8n UI
 
-1. Open `http://127.0.0.1:5678` in your browser and complete initial local owner setup.
-2. Under **Credentials → Add Credential → SMTP**, configure your SMTP server (e.g., Gmail App Password, Fastmail, or local SMTP relay).
-3. Import both workflows from this repo (**Workflows → Import from File**):
+1. Open `http://127.0.0.1:5678` in your browser (or access it cleanly from another workstation via an SSH tunnel without exposing n8n on the LAN: `ssh -L 5678:127.0.0.1:5678 <user>@<external-linux-ip>`, which also avoids Apple Magic Mouse horizontal-scroll canvas drift on Zorin OS).
+2. Import both workflows from this repo (**Workflows → Import from File**):
    - [n8n/workflows/weekly-dry-run-digest.json](n8n/workflows/weekly-dry-run-digest.json) — scheduled weekly dry-run check → Ollama summary → Email + Home Assistant push (silent when all nodes are `up_to_date`).
    - [n8n/workflows/live-rolling-upgrade.json](n8n/workflows/live-rolling-upgrade.json) — preflight gate → live serial upgrade → wait 45s for Ollama → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure.
-4. Open each imported workflow, select your saved **SMTP** credential in the **Send Email** node, and save.
-5. **Test safely first:** Run **Weekly Dry-Run Digest** manually via the **Manual Trigger** button to verify `cluster-upgrader`, Ollama, Email, and Home Assistant notifications end-to-end before activating any live schedule. *(Both workflows import as inactive by default.)*
+3. Configure SMTP directly inside the **Send Email** node (**Credential to connect with → Create new credential**):
+   - Use your regular email provider's SMTP (e.g., Gmail `smtp.gmail.com`, port `465`, SSL/TLS `On`, with a 16-character App Password).
+   - Leave **Client Host Name** blank, and set `NOTIFY_EMAIL_FROM` in `n8n.env` to the same email address you authenticate with.
+   - Select that same saved SMTP credential in the second workflow's **Send Email Report** node.
+4. **Test safely first:** Run **Weekly Dry-Run Digest** manually via **Execute Workflow** to verify `cluster-upgrader`, Ollama, Email, and Home Assistant end-to-end before activating any live schedule. *(Both workflows import as inactive by default.)*
+
+### 5. Ollama GPU Stability Checklist (For Passthrough GPU VMs)
+
+If Ollama falls back to `100% CPU`, times out, or drops from `ollama ps` after a request:
+1. **Use DKMS (`-open` for RTX 50-series / Blackwell) + `linux-headers-generic`** inside the Ollama VM so guest kernel updates never leave `nvidia` modules missing:
+   ```bash
+   sudo apt-get install -y linux-headers-generic nvidia-dkms-<ver>-open
+   ```
+   *(If UEFI Secure Boot is enabled in Proxmox, enroll the one-time MOK key on reboot.)*
+2. **Confirm both `nvidia` and `nvidia_uvm` are loaded** (`lsmod | grep nvidia`) — `nvidia-smi` works with only `nvidia`, but CUDA/Ollama requires `nvidia_uvm` as well.
+3. **Verify GPU offload and cgroup memory limits** inside the Ollama VM:
+   ```bash
+   ollama ps                                          # should show "100% GPU", not "100% CPU"
+   systemctl cat ollama | grep -i -E "Memory|Limit"   # check for restrictive MemoryMax limits
+   sudo dmesg | grep -i -E "oom|killed process"       # check if llama-server was OOM-killed
+   ```
+4. **Model storage speed:** Loading a 5+ GB model cold over a slow mount can take 30–45s; storing active models on local NVMe/SSD (or setting `OLLAMA_KEEP_ALIVE` appropriately) keeps inference under a few seconds.
 
 ---
 

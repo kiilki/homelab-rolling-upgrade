@@ -64,6 +64,12 @@ def test_workflow_has_email_ha_and_continue_on_fail_guards(workflow_path: Path) 
         timeout = guarded_node.get("parameters", {}).get("options", {}).get("timeout")
         assert isinstance(timeout, int) and timeout > 0
 
+    # Ollama nodes must have >= 60s timeout for cold VRAM loads and bounded context/output
+    ollama_node = ollama_nodes[0]
+    assert ollama_node["parameters"]["options"]["timeout"] >= 60000
+    body_expr = str(ollama_node["parameters"].get("jsonBody", ""))
+    assert "num_ctx" in body_expr and "num_predict" in body_expr
+
 
 def test_live_workflow_includes_ha_persistent_notification_and_pve_calc_last() -> None:
     live_path = N8N_DIR / "workflows" / "live-rolling-upgrade.json"
