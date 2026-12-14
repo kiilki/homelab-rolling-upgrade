@@ -436,6 +436,7 @@ class K3sNodeInfo(BaseModel):
     unschedulable: bool = False
     roles: list[str] = Field(default_factory=list)
     internal_ip: str | None = None
+    boot_id: str | None = None
 
 
 class CommandResult(BaseModel):

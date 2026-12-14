@@ -69,12 +69,17 @@ def _parse_k3s_node(item: dict[str, Any]) -> K3sNodeInfo:
             internal_ip = str(address.get("address") or "") or None
             break
 
+    node_info = status.get("nodeInfo") or {}
+    raw_boot_id = node_info.get("bootID") if isinstance(node_info, dict) else None
+    boot_id = str(raw_boot_id).strip() if raw_boot_id else None
+
     return K3sNodeInfo(
         name=name,
         ready=ready,
         unschedulable=bool(spec.get("unschedulable", False)),
         roles=roles,
         internal_ip=internal_ip,
+        boot_id=boot_id,
     )
 
 
@@ -196,10 +201,11 @@ class K3sClient:
         self,
         node_name: str,
         *,
+        expected_boot_id: str | None = None,
         timeout_seconds: int | None = None,
         poll_interval: float = 5.0,
     ) -> K3sNodeInfo:
-        """Poll a K3s node until condition ``Ready == True`` or timeout expires."""
+        """Poll a K3s node until ``Ready == True`` (and optional ``bootID`` matches)."""
         effective_timeout = (
             timeout_seconds
             if timeout_seconds is not None
@@ -211,9 +217,15 @@ class K3sClient:
         while True:
             try:
                 info = self.get_node(node_name)
-                if info.ready:
+                if not info.ready:
+                    last_error = f"node '{node_name}' Ready=False"
+                elif expected_boot_id is not None and info.boot_id != expected_boot_id:
+                    last_error = (
+                        f"node '{node_name}' still reporting stale bootID "
+                        f"{info.boot_id!r} (expected {expected_boot_id!r})"
+                    )
+                else:
                     return info
-                last_error = f"node '{node_name}' Ready=False"
             except K3sClientError as exc:
                 last_error = str(exc)
 

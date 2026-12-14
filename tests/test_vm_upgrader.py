@@ -301,6 +301,7 @@ def test_upgrade_vms_dry_run_orders_workers_cp_gpu_last_and_skips_untagged_and_s
 def test_upgrade_vms_live_drains_k3s_on_reboot_and_verifies_gpu_ollama() -> None:
     api = _build_vm_cluster_api()
     k3s_runner = _build_k3s_runner_with_roles()
+    k3s_runner.nodes["k8s-node-2"]["status"]["nodeInfo"] = {"bootID": "b-new"}
     ssh_runner = FakeVmSshRunner(
         {
             # K3s worker needs reboot (new kernel) -> MUST drain, reboot, wait Ready, uncordon

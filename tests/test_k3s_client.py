@@ -126,3 +126,37 @@ def test_wait_node_ready_times_out() -> None:
 
     with pytest.raises(K3sClientError, match="Timed out"):
         client.wait_node_ready("k8s-node-1", timeout_seconds=10, poll_interval=5.0)
+
+
+def test_wait_node_ready_waits_for_expected_boot_id_after_fast_reboot() -> None:
+    attempts = {"count": 0}
+
+    def stale_then_new_boot_runner(cmd: list[str], timeout: int) -> CommandResult:
+        attempts["count"] += 1
+        # First 2 polls still show stale pre-reboot Ready=True with old bootID
+        boot_id = "boot-new-uuid" if attempts["count"] >= 3 else "boot-old-uuid"
+        payload = {
+            "metadata": {"name": "k8s-node-2", "labels": {}},
+            "spec": {"unschedulable": True},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "nodeInfo": {"bootID": boot_id},
+            },
+        }
+        return CommandResult(command=cmd, returncode=0, stdout=json.dumps(payload))
+
+    clock = {"now": 0.0}
+    client = K3sClient(
+        runner=stale_then_new_boot_runner,
+        sleep_fn=lambda s: clock.__setitem__("now", clock["now"] + s),
+        monotonic_fn=lambda: clock["now"],
+    )
+    info = client.wait_node_ready(
+        "k8s-node-2",
+        expected_boot_id="boot-new-uuid",
+        timeout_seconds=30,
+        poll_interval=5.0,
+    )
+    assert info.ready is True
+    assert info.boot_id == "boot-new-uuid"
+    assert attempts["count"] == 3

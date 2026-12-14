@@ -734,9 +734,9 @@ class VmUpgradeOrchestrator:
                     if not dry_run:
                         self._emit_progress(
                             f"[vm/{guest.vmid} {guest.name}@{ssh_host}] "
-                            f"Waiting for K3s node '{k3s_node_name}' Ready..."
+                            f"Waiting for K3s node '{k3s_node_name}' Ready (boot_id={new_boot_id})..."
                         )
-                        self._k3s.wait_node_ready(k3s_node_name)
+                        self._k3s.wait_node_ready(k3s_node_name, expected_boot_id=new_boot_id)
                     self._k3s.uncordon_node(k3s_node_name, dry_run=dry_run)
                     if k3s_node_name in cordoned_k3s_nodes:
                         cordoned_k3s_nodes.remove(k3s_node_name)
