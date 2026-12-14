@@ -604,6 +604,7 @@ class CompactUpgradeSummary(BaseModel):
         "k3s",
         "k8s_audit",
         "weekly_supervisor",
+        "cve_audit",
     ]
     dry_run: bool
     status: str
@@ -877,3 +878,56 @@ class WeeklySupervisorReport(BaseModel):
     findings: list[SupervisorFinding] = Field(default_factory=list)
     major_upgrade_backlog: list[str] = Field(default_factory=list)
     ai_upgrade_prompt: str = ""
+
+
+class DiscoveredComponent(BaseModel):
+    """Live software component discovered across Proxmox, K3s, or workloads for CVE matching."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    layer: Literal["pve", "lxc", "vm", "k3s", "k8s_workload"]
+    version: str | None = None
+    osv_ecosystem: str | None = None
+    osv_package: str | None = None
+    kev_keywords: list[str] = Field(default_factory=list)
+    remediation_hint: str
+
+
+class CveFinding(BaseModel):
+    """Single matched Critical/High/CISA-KEV vulnerability affecting a live homelab component."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cve_id: str
+    advisory_id: str
+    source: Literal["osv", "cisa_kev"]
+    severity: Literal["critical", "high", "moderate", "low", "unknown"]
+    cvss_score: float | None = None
+    in_cisa_kev: bool = False
+    component: str
+    layer: Literal["pve", "lxc", "vm", "k3s", "k8s_workload"]
+    installed_version: str | None = None
+    fixed_version: str | None = None
+    summary: str
+    reference_url: str | None = None
+    remediation_hint: str
+    is_new: bool = True
+
+
+class CveAuditReport(BaseModel):
+    """Top-level read-only JSON report emitted by ``cluster-upgrader audit-cves --json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    min_severity: Literal["critical", "high"] = "critical"
+    kev_window_days: int = Field(default=30, ge=1)
+    components_scanned: int = Field(default=0, ge=0)
+    components: list[DiscoveredComponent] = Field(default_factory=list)
+    cve_findings: list[CveFinding] = Field(default_factory=list)
+    new_count: int = Field(default=0, ge=0)
+    already_seen_count: int = Field(default=0, ge=0)
+    kev_match_count: int = Field(default=0, ge=0)
+    feed_warnings: list[str] = Field(default_factory=list)
+    ai_remediation_prompt: str = ""

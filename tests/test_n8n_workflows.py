@@ -18,6 +18,7 @@ WORKFLOW_FILES = [
     N8N_DIR / "workflows" / "k3s-rolling-upgrade.json",
     N8N_DIR / "workflows" / "k8s-update-advisor.json",
     N8N_DIR / "workflows" / "weekly-supervisor-digest.json",
+    N8N_DIR / "workflows" / "cve-security-watchdog.json",
 ]
 
 _PRIVATE_IP_RE = re.compile(
@@ -171,6 +172,23 @@ def test_weekly_supervisor_workflow_is_read_only_and_pins_only_on_critical() -> 
     )
     assert "--no-dry-run" not in sup_cmd
     assert "summarize" in sup_cmd
+
+
+def test_cve_watchdog_workflow_records_seen_and_pins_ha_security_alert() -> None:
+    cve_path = N8N_DIR / "workflows" / "cve-security-watchdog.json"
+    raw = cve_path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+
+    assert "persistent_notification/create" in raw
+    assert "cluster_upgrader_cve_alert" in raw
+    exec_nodes = [n for n in data["nodes"] if n["type"] == "n8n-nodes-base.executeCommand"]
+    cve_cmd = next(
+        n["parameters"]["command"]
+        for n in exec_nodes
+        if "audit-cves" in n["parameters"]["command"]
+    )
+    assert "--record-seen" in cve_cmd
+    assert "summarize" in cve_cmd
 
 
 def test_n8n_directory_contains_no_hardcoded_lan_ips_or_tokens() -> None:

@@ -11,6 +11,7 @@ from cluster_upgrader.models import (
     ClusterUpgradeReport,
     CompactNodeSummary,
     CompactUpgradeSummary,
+    CveAuditReport,
     FailureDiagnostics,
     GateStatus,
     K3sClusterUpgradeReport,
@@ -880,6 +881,78 @@ def summarize_weekly_supervisor(report: WeeklySupervisorReport) -> CompactUpgrad
     )
 
 
+def summarize_cve_audit(report: CveAuditReport) -> CompactUpgradeSummary:
+    """Build a ``CompactUpgradeSummary`` from a read-only ``CveAuditReport``."""
+    compact_items: list[CompactNodeSummary] = []
+    body_lines = [
+        f"CVE Security Watchdog (min_severity={report.min_severity.upper()}, "
+        f"kev_window={report.kev_window_days}d): "
+        f"{report.new_count} new match(es), {report.already_seen_count} previously seen",
+        f"Homelab components scanned: {report.components_scanned}",
+    ]
+
+    if report.cve_findings:
+        body_lines.append("")
+        body_lines.append("Matched Vulnerabilities:")
+        for item in report.cve_findings:
+            kev = " [CISA KEV]" if item.in_cisa_kev else ""
+            score = f" CVSS {item.cvss_score:.1f}" if item.cvss_score is not None else ""
+            ver = (
+                f"{item.installed_version} -> {item.fixed_version}"
+                if item.installed_version and item.fixed_version
+                else (item.installed_version or "product match")
+            )
+            compact_items.append(
+                CompactNodeSummary(
+                    node=f"{item.cve_id} ({item.component})",
+                    status=item.severity,
+                    pve_version_change=f"{ver}{kev}",
+                    error_message=item.summary,
+                )
+            )
+            body_lines.append(
+                f"  - [{item.severity.upper()}{score}{kev}] {item.cve_id} on "
+                f"{item.component} ({item.layer}, {ver}): {item.summary}"
+            )
+            body_lines.append(f"      -> {item.remediation_hint}")
+    else:
+        body_lines.append("")
+        body_lines.append("No new Critical or CISA KEV vulnerabilities matched your live homelab stack.")
+
+    if report.feed_warnings:
+        body_lines.append("")
+        body_lines.append("Feed Warnings:")
+        for warn in report.feed_warnings:
+            body_lines.append(f"  - {warn}")
+
+    if report.ai_remediation_prompt:
+        body_lines.append("")
+        body_lines.append("--- Copy-Paste AI Remediation Prompt ---")
+        body_lines.append(report.ai_remediation_prompt)
+
+    has_new = report.new_count > 0
+    if has_new:
+        kev_note = f" ({report.kev_match_count} CISA KEV)" if report.kev_match_count else ""
+        subject = (
+            f"[cluster-upgrader] SECURITY ALERT: {report.new_count} New Critical CVE(s){kev_note}"
+        )
+    else:
+        subject = "[cluster-upgrader] CVE Watchdog: No new Critical/KEV vulnerabilities"
+
+    return CompactUpgradeSummary(
+        timestamp=report.timestamp,
+        scope="cve_audit",
+        dry_run=True,
+        status="alert" if has_new else "clean",
+        updates_pending=has_new,
+        action_required=has_new,
+        nodes=compact_items,
+        notification_subject=subject,
+        fallback_body="\n".join(body_lines),
+        ai_upgrade_prompt=report.ai_remediation_prompt or None,
+    )
+
+
 def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     """Parse any ``cluster-upgrader --json`` report and return a ``CompactUpgradeSummary``."""
     try:
@@ -890,6 +963,8 @@ def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object from cluster-upgrader output.")
 
+    if "cve_findings" in payload:
+        return summarize_cve_audit(CveAuditReport.model_validate(payload))
     if "scorecards" in payload and "findings" in payload:
         return summarize_weekly_supervisor(WeeklySupervisorReport.model_validate(payload))
     if "workloads" in payload and "ai_upgrade_prompt" in payload:

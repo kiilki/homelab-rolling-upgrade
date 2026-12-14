@@ -367,13 +367,30 @@ $CLI weekly-digest --days 7 --json --env-file "$ENV_FILE" | tee ~/weekly-supervi
 $CLI summarize --input ~/weekly-supervisor.json
 ```
 
+### 9. Critical CVE & CISA KEV Security Watchdog (`audit-cves`)
+
+Dynamically build an SBOM of your running Proxmox VE, K3s, and Kubernetes workload stack and poll **OSV.dev** (exact version-range checks) + **CISA KEV** (actively exploited vulnerabilities added in the last 30 days) with zero API keys:
+
+```bash
+# Read-only check for Critical or CISA KEV vulnerabilities matching your live stack
+$CLI audit-cves --env-file "$ENV_FILE"
+
+# Also include HIGH severity CVEs (or print only the AI emergency remediation prompt)
+$CLI audit-cves --min-severity high --env-file "$ENV_FILE"
+$CLI audit-cves --prompt-only --env-file "$ENV_FILE"
+
+# Deduplicated daily check (used by n8n to alert once per new CVE)
+$CLI audit-cves --min-severity critical --record-seen --json --env-file "$ENV_FILE" | tee ~/cve-audit.json
+$CLI summarize --input ~/cve-audit.json
+```
+
 ---
 
 ## Exit Codes
 
 | Exit Code | Meaning | JSON Output Model |
 | :--- | :--- | :--- |
-| `0` | Success (`discover`, `preflight` passed, `audit-k8s`, `weekly-digest`, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, `LxcUpgradeClusterReport`, `VmUpgradeClusterReport`, `K3sClusterUpgradeReport`, `K8sAuditReport`, `WeeklySupervisorReport`, or `CompactUpgradeSummary` |
+| `0` | Success (`discover`, `preflight` passed, `audit-k8s`, `audit-cves`, `weekly-digest`, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, `LxcUpgradeClusterReport`, `VmUpgradeClusterReport`, `K3sClusterUpgradeReport`, `K8sAuditReport`, `CveAuditReport`, `WeeklySupervisorReport`, or `CompactUpgradeSummary` |
 | `1` | Blocked by a preflight safety gate or halted mid-upgrade (`status: "failed"`) | `PreflightReport` or upgrade report with `diagnostics` |
 | `2` | Configuration validation error, summary parse error, or fatal API connectivity/auth error | `CliErrorReport` |
 
@@ -491,6 +508,7 @@ systemctl --user status n8n.service
    - [n8n/workflows/k3s-rolling-upgrade.json](n8n/workflows/k3s-rolling-upgrade.json) — separate maintenance window (Fri 03:00) for patch-only serial K3s upgrades (`upgrade-k3s --no-dry-run`) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure (silent when all K3s nodes are `up_to_date`).
    - [n8n/workflows/k8s-update-advisor.json](n8n/workflows/k8s-update-advisor.json) — read-only weekly K8s update advisor (Sat 19:00) running `audit-k8s --json` → Ollama short summary + verbatim copy-paste AI upgrade prompt emailed when updates are waiting (silent when everything is current).
    - [n8n/workflows/weekly-supervisor-digest.json](n8n/workflows/weekly-supervisor-digest.json) — read-only Sunday evening supervisor (Sun 18:00) running `weekly-digest --days 7 --json` → always sends a calm Sunday heartbeat email (Ollama executive review + deterministic scorecard + verbatim AI Architectural Review Prompt when warranted); pings Home Assistant only on `warn`/`critical` and pins a dashboard alert on `critical`.
+   - [n8n/workflows/cve-security-watchdog.json](n8n/workflows/cve-security-watchdog.json) — daily 08:00 Critical CVE & CISA KEV watchdog running `audit-cves --min-severity critical --record-seen --json` → silent when 0 new Critical/KEV vulnerabilities match your live stack; alerts via Ollama impact brief + Email + Home Assistant push + pinned HA Security Alert (`cluster_upgrader_cve_alert`) with a verbatim AI remediation prompt when a new match appears.
 3. Configure SMTP directly inside the **Send Email** node (**Credential to connect with → Create new credential**):
    - Use your regular email provider's SMTP (e.g., Gmail `smtp.gmail.com`, port `465`, SSL/TLS `On`, with a 16-character App Password).
    - Leave **Client Host Name** blank, and set `NOTIFY_EMAIL_FROM` in `n8n.env` to the same email address you authenticate with.

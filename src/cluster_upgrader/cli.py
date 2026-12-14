@@ -16,6 +16,7 @@ from cluster_upgrader.config import (
     UpgraderSettings,
     VmSshSettings,
 )
+from cluster_upgrader.cve_auditor import CveWatchdogAuditor
 from cluster_upgrader.k3s_client import K3sClient, K3sClientError
 from cluster_upgrader.k3s_upgrader import K3sUpgradeOrchestrator
 from cluster_upgrader.k8s_auditor import K8sClusterAuditor
@@ -24,6 +25,7 @@ from cluster_upgrader.models import (
     CliErrorReport,
     ClusterDiscoveryReport,
     ClusterUpgradeReport,
+    CveAuditReport,
     K3sClusterUpgradeReport,
     K8sAuditReport,
     LxcUpgradeClusterReport,
@@ -160,6 +162,26 @@ def build_weekly_supervisor(
         runs_dir=resolved_runs_dir,
         read_client=read_client,
         k3s_client=k3s_client,
+    )
+
+
+def build_cve_auditor(
+    *,
+    env_file: Path | None = None,
+    seen_file: Path | None = None,
+) -> CveWatchdogAuditor:
+    """Assemble the Phase 9 read-only Critical CVE & CISA KEV watchdog."""
+    resolved_seen = (
+        seen_file.expanduser()
+        if seen_file is not None
+        else UpgraderSettings.from_env_file(env_file=env_file).seen_cves_file
+    )
+    read_client = build_proxmox_client(env_file=env_file)
+    k3s_client = K3sClient(settings=K3sSettings.from_env_file(env_file=env_file))
+    return CveWatchdogAuditor(
+        read_client=read_client,
+        k3s_client=k3s_client,
+        seen_cves_file=resolved_seen,
     )
 
 
@@ -424,6 +446,34 @@ def _render_weekly_supervisor_text(report: WeeklySupervisorReport) -> str:
         lines.append("")
         lines.append("=== Copy-Paste AI Architectural Review Prompt ===")
         lines.append(report.ai_upgrade_prompt)
+    return "\n".join(lines)
+
+
+def _render_cve_audit_text(report: CveAuditReport) -> str:
+    lines = [
+        f"CVE Security Watchdog (min_severity={report.min_severity.upper()}, "
+        f"kev_days={report.kev_window_days}): {report.new_count} new, "
+        f"{report.already_seen_count} previously seen, {report.components_scanned} component(s) scanned"
+    ]
+    if report.cve_findings:
+        for item in report.cve_findings:
+            kev = " [CISA KEV]" if item.in_cisa_kev else ""
+            score = f" CVSS {item.cvss_score:.1f}" if item.cvss_score is not None else ""
+            lines.append(
+                f"  - [{item.severity.upper()}{score}{kev}] {item.cve_id} on {item.component} "
+                f"({item.layer}): {item.summary}"
+            )
+            lines.append(f"      -> {item.remediation_hint}")
+    else:
+        lines.append("  No new Critical/KEV vulnerabilities matched your live homelab stack.")
+    if report.feed_warnings:
+        lines.append("Feed Warnings:")
+        for warn in report.feed_warnings:
+            lines.append(f"  - {warn}")
+    if report.ai_remediation_prompt:
+        lines.append("")
+        lines.append("=== Copy-Paste AI Remediation Prompt ===")
+        lines.append(report.ai_remediation_prompt)
     return "\n".join(lines)
 
 
@@ -1035,6 +1085,94 @@ def weekly_digest_command(
         typer.echo(report.ai_upgrade_prompt)
     else:
         typer.echo(_render_weekly_supervisor_text(report))
+
+
+@app.command("audit-cves")
+def audit_cves_command(
+    min_severity: Annotated[
+        str,
+        typer.Option(
+            "--min-severity",
+            help="Minimum severity to report: 'critical' (default) or 'high'. CISA KEV always alerts.",
+        ),
+    ] = "critical",
+    kev_days: Annotated[
+        int,
+        typer.Option(
+            "--kev-days",
+            min=1,
+            max=365,
+            help="Lookback window in days for newly added CISA KEV zero-day entries (default: 30).",
+        ),
+    ] = 30,
+    record_seen: Annotated[
+        bool,
+        typer.Option(
+            "--record-seen/--no-record-seen",
+            help="Persist newly alerted CVE IDs to seen_cves.json for daily deduplication.",
+        ),
+    ] = False,
+    include_seen: Annotated[
+        bool,
+        typer.Option(
+            "--include-seen",
+            help="Include previously alerted CVEs in output instead of only new matches.",
+        ),
+    ] = False,
+    seen_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--seen-file",
+            help="Optional path to seen_cves.json deduplication state file.",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured CveAuditReport JSON for n8n/Ollama."),
+    ] = False,
+    prompt_only: Annotated[
+        bool,
+        typer.Option(
+            "--prompt-only",
+            help="Print only the ready-to-paste AI emergency remediation prompt (if any).",
+        ),
+    ] = False,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Optional path to a .env file."),
+    ] = None,
+) -> None:
+    """Poll OSV.dev and CISA KEV for Critical/KEV vulnerabilities matching your live homelab."""
+    sev_norm = min_severity.strip().lower()
+    if sev_norm not in ("critical", "high"):
+        _emit_error(
+            "ConfigurationError",
+            f"--min-severity must be 'critical' or 'high', got {min_severity!r}.",
+            json_output=json_output,
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        auditor = build_cve_auditor(env_file=env_file, seen_file=seen_file)
+        report = auditor.audit(
+            min_severity=sev_norm,  # type: ignore[arg-type]
+            kev_window_days=kev_days,
+            record_seen=record_seen,
+            include_seen=include_seen,
+        )
+    except (ValidationError, ValueError) as exc:
+        _emit_error("ConfigurationError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+    except ProxmoxClientError as exc:
+        _emit_error("ProxmoxClientError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    elif prompt_only:
+        typer.echo(report.ai_remediation_prompt)
+    else:
+        typer.echo(_render_cve_audit_text(report))
 
 
 @app.command("summarize")

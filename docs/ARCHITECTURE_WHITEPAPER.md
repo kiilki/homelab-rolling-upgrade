@@ -14,7 +14,7 @@ Operating a multi-node hyperconverged homelab—combining **Proxmox VE**, **Ceph
 `cluster-upgrader` solves this through a **strict two-plane architecture**:
 
 1. **Deterministic Execution Plane (Python CLI):** A strongly typed Python 3.12+ CLI (`proxmoxer`, `pydantic` v2, `typer`, OpenSSH, `kubectl`) that discovers live cluster topology dynamically at runtime, enforces nine non-negotiable safety invariants, supports `--dry-run` on every mutating operation, and emits structured JSON reports and diagnostics.
-2. **External Control Plane (n8n + Local Ollama + Out-of-Band Alerts):** Seven independent, staggered **n8n** workflows running on an **external Linux host outside the Proxmox cluster** trigger the CLI on a weekly schedule, archive every run's JSON output, pass compact summaries to a **local GPU-accelerated Ollama** instance for human-readable triage, and deliver resilient notifications via **Email (SMTP)** and **Home Assistant**.
+2. **External Control Plane (n8n + Local Ollama + Out-of-Band Alerts):** Eight independent, staggered **n8n** workflows running on an **external Linux host outside the Proxmox cluster** trigger the CLI on daily and weekly schedules, archive every run's JSON output, pass clean summaries to a **local GPU-accelerated Ollama** instance for human-readable triage, and deliver resilient notifications via **Email (SMTP)** and **Home Assistant**.
 
 > **Core Security Principle:** Large Language Models (LLMs) **never** generate, modify, or execute raw shell commands against live infrastructure. LLMs are strictly confined to read-only summarization of deterministic JSON/text reports and human-in-the-loop guidance for major upgrades.
 
@@ -29,7 +29,7 @@ Running the orchestrator and n8n on a lightweight **standalone external Linux ho
 ```mermaid
 flowchart LR
     subgraph External["External Control Host (Standalone Linux)"]
-        N8N["n8n Workflow Engine<br/>(7 Staggered Weekly Workflows)"]
+        N8N["n8n Workflow Engine<br/>(8 Staggered Workflows)"]
         CLI["cluster-upgrader CLI<br/>(Deterministic Python Execution Plane)"]
         ARCHIVE["Local State Store<br/>(Power Snapshots & Run JSON Archives)"]
         N8N -->|"Execute Command (--json)"| CLI
@@ -83,6 +83,7 @@ The codebase separates read-only discovery, state-changing mutations, transport 
 | `k3s_upgrader.py` | **Layer 4:** Serial K3s Kubernetes patch upgrader with etcd snapshots and SHA256-verified binary swap (`upgrade-k3s`). | Gated |
 | `k8s_auditor.py` | **Layer 5:** Read-only K3s channel + multi-arch OCI registry auditor and copy-paste AI prompt generator (`audit-k8s`). | **Strictly Read-Only** |
 | `supervisor.py` | **Layer 6:** Read-only 7-day archive & live architectural drift/HA-placement supervisor (`weekly-digest`). | **Strictly Read-Only** |
+| `cve_auditor.py` | **Layer 7:** Read-only Critical CVE & CISA KEV security watchdog using dynamic SBOM discovery + OSV.dev + CISA KEV (`audit-cves`). | **Strictly Read-Only** |
 | `summary.py` | Deterministic JSON compaction and fallback plain-text renderer for Ollama and n8n notifications (`summarize`). | None |
 | `cli.py` | Typer CLI entrypoint enforcing uniform `--dry-run`, `--json`, `-v`/`--verbose`, `--env-file`, and `0`/`1`/`2` exit codes. | Dispatches |
 
@@ -195,6 +196,13 @@ Acts as a weekly SRE heartbeat and cross-layer architectural auditor:
 - **Live Architectural & Drift Checks:** Audits live cluster quorum, offline nodes, Ceph `HEALTH_OK` and **leftover `noout` flags**, PVE version skew, K3s version skew, `NotReady` or **leftover cordoned K3s nodes**, and **K3s HA placement symmetry** (flagging if 2+ K3s VMs are stacked on the same Proxmox host).
 - **Architectural Review Prompt:** When `warn`/`critical` findings or major-upgrade backlog items exist, generates a sanitized **Copy-Paste AI Architectural Review Prompt** for strategic planning.
 
+### 4.7 Layer 7: Daily Critical CVE & CISA KEV Security Watchdog (`audit-cves`)
+
+Provides continuous zero-API-key security awareness without NVD alert fatigue:
+- **Dynamic SBOM Discovery:** Extracts exact versions of Proxmox VE, K3s (`v1.36.x`), Kubernetes, and pinned Kubernetes workloads (MetalLB, Ceph-CSI, CSI sidecars, etc.), plus product keywords for exposed floating-tag services (Nginx Proxy Manager, Home Assistant, Grafana, Portainer, Tailscale, AdGuard, OpenSSH, Linux kernel).
+- **Dual Authoritative Feeds:** Batch-queries **OSV.dev** (`/v1/querybatch`) for exact version-range matches (computing CVSS v3.x base scores locally when only vector strings are provided) and cross-references **CISA KEV** (`known_exploited_vulnerabilities.json`) for actively exploited vulnerabilities added within the lookback window (`--kev-days 30`).
+- **Deduplication & Emergency Handoff:** Persists alerted CVE IDs atomically to `seen_cves.json` (when `--record-seen` is passed by n8n) so daily polls alert strictly once per new Critical/KEV CVE and render a sanitized **Copy-Paste AI Remediation Prompt** mapped to the exact affected layer.
+
 ---
 
 ## 5. Control Plane: n8n Workflows, Ollama Triage & Scheduling
@@ -215,6 +223,7 @@ flowchart LR
 
 | Schedule | Workflow File | CLI Command | Notification Policy |
 | :--- | :--- | :--- | :--- |
+| **Daily 08:00** | `n8n/workflows/cve-security-watchdog.json` | `audit-cves --min-severity critical --record-seen --json` | Silent when 0 new Critical/KEV CVEs match; Email + HA push + pinned HA Security Alert with verbatim AI remediation prompt on match. |
 | **Tue 03:00** | `n8n/workflows/lxc-rolling-upgrade.json` | `upgrade-lxcs --no-dry-run --json` | Silent if all `up_to_date`; Email + HA push on upgrade or failure; HA Persistent Alert on failure. |
 | **Thu 03:00** | `n8n/workflows/vm-rolling-upgrade.json` | `upgrade-vms --no-dry-run --json` | Silent if all `up_to_date`; 75s Ollama boot wait; Email + HA push; HA Persistent Alert on failure. |
 | **Fri 03:00** | `n8n/workflows/k3s-rolling-upgrade.json` | `upgrade-k3s --no-dry-run --json` | Patch-only; silent if all `up_to_date`; Email + HA push; HA Persistent Alert on failure. |

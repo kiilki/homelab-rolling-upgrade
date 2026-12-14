@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -16,6 +17,7 @@ from cluster_upgrader.models import (
     CliErrorReport,
     ClusterDiscoveryReport,
     ClusterUpgradeReport,
+    CveAuditReport,
     K3sClusterUpgradeReport,
     K8sAuditReport,
     LxcUpgradeClusterReport,
@@ -565,3 +567,47 @@ def test_cli_weekly_digest_json_and_prompt_only(
     res_prompt = runner.invoke(cli.app, ["weekly-digest", "--days", "7", "--skip-live", "--prompt-only"])
     assert res_prompt.exit_code == 0, res_prompt.output
     assert "Missing weekly workflow runs" in res_prompt.stdout
+
+
+def test_cli_audit_cves_json_prompt_only_and_invalid_severity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from cluster_upgrader.cve_auditor import CveWatchdogAuditor
+    from tests.test_cve_auditor import _FakeKevClient, _FakeOsvClient
+
+    def _make_auditor() -> CveWatchdogAuditor:
+        return CveWatchdogAuditor(
+            read_client=ReadOnlyProxmoxClient(api=build_writable_mock_proxmox_api()),
+            k3s_client=None,
+            osv_client=_FakeOsvClient({}),
+            kev_client=_FakeKevClient(
+                [
+                    {
+                        "cveID": "CVE-2026-88888",
+                        "vendorProject": "Proxmox",
+                        "product": "Proxmox VE",
+                        "vulnerabilityName": "Proxmox VE RCE",
+                        "dateAdded": "2026-12-12",
+                    }
+                ]
+            ),
+            seen_cves_file=tmp_path / "seen.json",
+            now_fn=lambda: datetime(2026, 12, 14, 8, 0, 0, tzinfo=UTC),
+        )
+
+    monkeypatch.setattr(cli, "build_cve_auditor", lambda **kwargs: _make_auditor())
+
+    res_json = runner.invoke(cli.app, ["audit-cves", "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    report = CveAuditReport.model_validate_json(res_json.stdout)
+    assert report.new_count == 1
+
+    res_prompt = runner.invoke(cli.app, ["audit-cves", "--prompt-only"])
+    assert res_prompt.exit_code == 0, res_prompt.output
+    assert "CVE-2026-88888" in res_prompt.stdout
+
+    res_bad = runner.invoke(cli.app, ["audit-cves", "--min-severity", "low", "--json"])
+    assert res_bad.exit_code == 2
+    err = CliErrorReport.model_validate_json(res_bad.stdout)
+    assert err.error_type == "ConfigurationError"

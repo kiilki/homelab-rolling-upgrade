@@ -13,6 +13,8 @@ from cluster_upgrader.models import (
     CliErrorReport,
     ClusterUpgradeReport,
     CompactUpgradeSummary,
+    CveAuditReport,
+    CveFinding,
     FailureDiagnostics,
     GuestType,
     K3sClusterUpgradeReport,
@@ -503,3 +505,43 @@ def test_summarize_weekly_supervisor_warn_and_critical() -> None:
     assert summary.ai_upgrade_prompt == "Review HA placement and Debian 12 LXCs."
     assert "Warnings & Review Items" in summary.notification_subject
     assert "Copy-Paste AI Architectural Review Prompt" in summary.fallback_body
+
+
+def test_summarize_cve_audit_alert_and_clean() -> None:
+    alert_report = CveAuditReport(
+        min_severity="critical",
+        kev_window_days=30,
+        components_scanned=10,
+        cve_findings=[
+            CveFinding(
+                cve_id="CVE-2026-90001",
+                advisory_id="GO-2026-9001",
+                source="osv",
+                severity="critical",
+                cvss_score=9.8,
+                in_cisa_kev=True,
+                component="metallb-system/controller",
+                layer="k8s_workload",
+                installed_version="v0.15.3",
+                fixed_version="0.15.4",
+                summary="Critical RCE",
+                remediation_hint="Upgrade MetalLB to v0.15.4",
+                is_new=True,
+            )
+        ],
+        new_count=1,
+        kev_match_count=1,
+        ai_remediation_prompt="Emergency triage prompt for CVE-2026-90001",
+    )
+    summary = summarize_any_json(alert_report.model_dump_json())
+    assert summary.scope == "cve_audit"
+    assert summary.action_required is True
+    assert summary.updates_pending is True
+    assert "SECURITY ALERT: 1 New Critical CVE(s) (1 CISA KEV)" in summary.notification_subject
+    assert summary.ai_upgrade_prompt == "Emergency triage prompt for CVE-2026-90001"
+    assert "Copy-Paste AI Remediation Prompt" in summary.fallback_body
+
+    clean_report = CveAuditReport(components_scanned=10, new_count=0)
+    clean_summary = summarize_any_json(clean_report.model_dump_json())
+    assert clean_summary.action_required is False
+    assert clean_summary.status == "clean"
