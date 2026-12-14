@@ -17,6 +17,7 @@ from cluster_upgrader.models import (
     ClusterDiscoveryReport,
     ClusterUpgradeReport,
     K3sClusterUpgradeReport,
+    K8sAuditReport,
     LxcUpgradeClusterReport,
     NodeUpgradeReport,
     PreflightReport,
@@ -502,3 +503,39 @@ def test_cli_upgrade_k3s_dry_run_live_verbose_and_failure(
     fail_report = K3sClusterUpgradeReport.model_validate_json(res_fail.stdout)
     assert fail_report.status == UpgradeStatus.FAILED
     assert fail_report.halted_on_node == "k8s-node-1"
+
+
+def test_cli_audit_k8s_json_and_prompt_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cluster_upgrader.k8s_auditor import K8sClusterAuditor
+    from tests.test_k8s_auditor import _FakeAuditKubectlRunner, _FakeOciRegistry
+
+    def _make_auditor() -> K8sClusterAuditor:
+        return K8sClusterAuditor(
+            k3s_client=K3sClient(runner=_FakeAuditKubectlRunner(), sleep_fn=lambda _: None),
+            registry_client=_FakeOciRegistry(
+                tags_by_repo={
+                    ("quay.io", "metallb/controller"): ["v0.15.3", "v0.16.2"],
+                    ("quay.io", "cephcsi/cephcsi"): ["v3.17.0"],
+                    ("registry-1.docker.io", "library/influxdb"): ["1.8.10", "2.7.11"],
+                },
+                digests_by_ref={
+                    ("ghcr.io", "home-assistant/home-assistant", "stable"): {"sha256:" + "f" * 64},
+                    ("registry-1.docker.io", "grafana/grafana", "latest"): {"sha256:" + "b" * 64},
+                    ("registry-1.docker.io", "library/water-heater-optimizer", "latest"): None,
+                },
+            ),
+            channel_resolver=lambda ch: "v1.36.7+k3s1" if ch == "v1.36" else "v1.37.1+k3s1",
+        )
+
+    monkeypatch.setattr(cli, "build_k8s_auditor", lambda env_file=None: _make_auditor())
+
+    res_json = runner.invoke(cli.app, ["audit-k8s", "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    report = K8sAuditReport.model_validate_json(res_json.stdout)
+    assert report.updates_available is True
+    assert report.update_count == 4
+
+    res_prompt = runner.invoke(cli.app, ["audit-k8s", "--prompt-only"])
+    assert res_prompt.exit_code == 0, res_prompt.output
+    assert "metallb-system/controller" in res_prompt.stdout
+    assert "Please help me plan and execute these updates safely:" in res_prompt.stdout

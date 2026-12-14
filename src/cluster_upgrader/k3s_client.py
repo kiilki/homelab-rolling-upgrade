@@ -74,6 +74,8 @@ def _parse_k3s_node(item: dict[str, Any]) -> K3sNodeInfo:
     boot_id = str(raw_boot_id).strip() if raw_boot_id else None
     raw_kubelet_ver = node_info.get("kubeletVersion") if isinstance(node_info, dict) else None
     kubelet_version = str(raw_kubelet_ver).strip() if raw_kubelet_ver else None
+    raw_arch = node_info.get("architecture") if isinstance(node_info, dict) else None
+    architecture = str(raw_arch).strip() if raw_arch else None
 
     return K3sNodeInfo(
         name=name,
@@ -83,6 +85,7 @@ def _parse_k3s_node(item: dict[str, Any]) -> K3sNodeInfo:
         internal_ip=internal_ip,
         boot_id=boot_id,
         kubelet_version=kubelet_version,
+        architecture=architecture,
     )
 
 
@@ -107,6 +110,25 @@ class K3sClient:
         if self._settings.kubeconfig is not None:
             cmd.extend(["--kubeconfig", str(self._settings.kubeconfig)])
         return cmd
+
+    def get_json(self, args: list[str], *, timeout: int = 30) -> dict[str, Any]:
+        """Run a strictly read-only ``kubectl get <args> -o json`` query."""
+        cmd = [*self._base_cmd(), "get", *args, "-o", "json"]
+        result = self._runner(cmd, timeout)
+        if result.returncode != 0:
+            raise K3sClientError(
+                f"kubectl get {' '.join(args)} failed (rc={result.returncode}): "
+                f"{result.stderr.strip()}"
+            )
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise K3sClientError(
+                f"Failed parsing kubectl get {' '.join(args)} JSON: {exc}"
+            ) from exc
+        if not isinstance(payload, dict):
+            raise K3sClientError(f"Unexpected kubectl get {' '.join(args)} payload: expected object")
+        return payload
 
     def list_nodes(self) -> list[K3sNodeInfo]:
         """Discover live K3s nodes via ``kubectl get nodes -o json``."""

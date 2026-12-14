@@ -1,0 +1,285 @@
+{
+  "name": "Homelab Rolling Upgrade - K8s Update Advisor (Read-Only)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "66666666-6666-4666-8666-666666666601",
+      "name": "Weekly Advisor (Sat 19:00)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        100,
+        120
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                6
+              ],
+              "triggerAtHour": 19,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "66666666-6666-4666-8666-666666666602",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        100,
+        280
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "66666666-6666-4666-8666-666666666603",
+      "name": "Run Read-Only K8s Update Audit & Summarize",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        340,
+        200
+      ],
+      "parameters": {
+        "command": "bash -c 'set -o pipefail; CLI=\"${CLUSTER_UPGRADER_BIN:-$HOME/homelab-rolling-upgrade/.venv/bin/cluster-upgrader}\"; ENV_FILE=\"${CLUSTER_UPGRADER_ENV_FILE:-$HOME/.config/cluster-upgrader/proxmox.env}\"; RUNS_DIR=\"${CLUSTER_UPGRADER_RUNS_DIR:-$HOME/.local/state/cluster-upgrader/runs}\"; mkdir -p \"$RUNS_DIR\"; OUT=\"$RUNS_DIR/k8s-audit-$(date -u +%Y%m%dT%H%M%SZ).json\"; set +e; \"$CLI\" audit-k8s --json --env-file \"$ENV_FILE\" > \"$OUT\"; set -e; \"$CLI\" summarize --input \"$OUT\" --json'"
+      }
+    },
+    {
+      "id": "66666666-6666-4666-8666-666666666604",
+      "name": "Parse Audit Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        580,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nconst { fallback_body, ai_upgrade_prompt, ...compactForOllama } = summary;\nreturn [{\n  json: {\n    summary,\n    summary_json: JSON.stringify(compactForOllama, null, 2),\n    should_notify: Boolean(summary.updates_pending || summary.action_required),\n    action_required: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body,\n    ai_upgrade_prompt: ai_upgrade_prompt || ''\n  }\n}];"
+      }
+    },
+    {
+      "id": "66666666-6666-4666-8666-666666666605",
+      "name": "Updates Available?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        820,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-k8s-audit-notify",
+              "leftValue": "={{ $json.should_notify }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "66666666-6666-4666-8666-666666666606",
+      "name": "Ollama Triage Summary (Fallback Safe)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        340,
+        480
+      ],
+      "continueOnFail": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.OLLAMA_BASE_URL || 'http://ollama.example.lan:11434') + '/api/chat' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL || 'llama3.1:latest', stream: false, options: { num_ctx: 2048, num_predict: 500, temperature: 0.2 }, messages: [{ role: 'system', content: 'You are a concise Kubernetes operations advisor summarizing read-only K8s update audit JSON from cluster-upgrader. Base every statement strictly on the provided JSON. Never invent namespaces, versions, or shell commands. Write at most 150 words grouping updates by risk (patch vs. minor/major) and noting which ones need careful release-note review.' }, { role: 'user', content: 'Summarize these available Kubernetes updates:\\n\\n' + $json.summary_json }] }) }}",
+        "options": {
+          "timeout": 120000
+        }
+      }
+    },
+    {
+      "id": "66666666-6666-4666-8666-666666666607",
+      "name": "Compose Advisor Email (Ollama + Verbatim AI Prompt)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        580,
+        480
+      ],
+      "parameters": {
+        "jsCode": "const parsed = $('Parse Audit Summary').first().json;\nconst ollamaResp = $input.first().json || {};\nconst ollamaText = ollamaResp?.message?.content?.trim();\nconst usedOllama = Boolean(ollamaText);\n\nconst promptSection = parsed.ai_upgrade_prompt\n  ? `\\n\\n--- Copy-Paste AI Upgrade Prompt ---\\n\\n${parsed.ai_upgrade_prompt}`\n  : '';\n\nconst emailBody = usedOllama\n  ? `${ollamaText}${promptSection}`\n  : `[Ollama unavailable - deterministic fallback]\\n\\n${parsed.fallback_body}`;\n\nconst pushMessage = usedOllama\n  ? `${ollamaText}\\n\\n(Full copy-paste AI upgrade prompt sent by email.)`\n  : `${parsed.notification_subject} — check email for details and AI upgrade prompt.`;\n\nreturn [{\n  json: {\n    subject: parsed.notification_subject,\n    email_body: emailBody,\n    push_message: pushMessage,\n    used_ollama: usedOllama\n  }\n}];"
+      }
+    },
+    {
+      "id": "66666666-6666-4666-8666-666666666608",
+      "name": "Send Advisor Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        820,
+        400
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.NOTIFY_EMAIL_FROM || 'upgrader@example.lan' }}",
+        "toEmail": "={{ $env.NOTIFY_EMAIL_TO || 'admin@example.lan' }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.email_body }}"
+      }
+    },
+    {
+      "id": "66666666-6666-4666-8666-666666666609",
+      "name": "Home Assistant Mobile Push",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        820,
+        560
+      ],
+      "continueOnFail": true,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.HA_BASE_URL || 'http://homeassistant.example.lan:8123') + '/api/services/notify/' + ($env.HA_NOTIFY_SERVICE || 'notify') }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + ($env.HA_LONG_LIVED_TOKEN || '') }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ title: $json.subject, message: $json.push_message }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Weekly Advisor (Sat 19:00)": {
+      "main": [
+        [
+          {
+            "node": "Run Read-Only K8s Update Audit & Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Run Read-Only K8s Update Audit & Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Read-Only K8s Update Audit & Summarize": {
+      "main": [
+        [
+          {
+            "node": "Parse Audit Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Audit Summary": {
+      "main": [
+        [
+          {
+            "node": "Updates Available?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Updates Available?": {
+      "main": [
+        [
+          {
+            "node": "Ollama Triage Summary (Fallback Safe)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Ollama Triage Summary (Fallback Safe)": {
+      "main": [
+        [
+          {
+            "node": "Compose Advisor Email (Ollama + Verbatim AI Prompt)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose Advisor Email (Ollama + Verbatim AI Prompt)": {
+      "main": [
+        [
+          {
+            "node": "Send Advisor Email",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Home Assistant Mobile Push",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "homelab"
+    },
+    {
+      "name": "cluster-upgrader"
+    },
+    {
+      "name": "k8s-advisor"
+    }
+  ]
+}

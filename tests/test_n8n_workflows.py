@@ -16,6 +16,7 @@ WORKFLOW_FILES = [
     N8N_DIR / "workflows" / "lxc-rolling-upgrade.json",
     N8N_DIR / "workflows" / "vm-rolling-upgrade.json",
     N8N_DIR / "workflows" / "k3s-rolling-upgrade.json",
+    N8N_DIR / "workflows" / "k8s-update-advisor.json",
 ]
 
 _PRIVATE_IP_RE = re.compile(
@@ -137,6 +138,22 @@ def test_k3s_workflow_runs_patch_only_upgrade_k3s_and_includes_ha_persistent_not
     assert "--no-dry-run" in k3s_cmd
     assert "--allow-minor-jump" not in k3s_cmd
     assert "summarize" in k3s_cmd
+
+
+def test_k8s_advisor_workflow_is_read_only_and_appends_verbatim_ai_prompt() -> None:
+    advisor_path = N8N_DIR / "workflows" / "k8s-update-advisor.json"
+    raw = advisor_path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+
+    exec_nodes = [n for n in data["nodes"] if n["type"] == "n8n-nodes-base.executeCommand"]
+    audit_cmd = next(
+        n["parameters"]["command"]
+        for n in exec_nodes
+        if "audit-k8s" in n["parameters"]["command"]
+    )
+    assert "--no-dry-run" not in audit_cmd
+    assert "summarize" in audit_cmd
+    assert "ai_upgrade_prompt" in raw
 
 
 def test_n8n_directory_contains_no_hardcoded_lan_ips_or_tokens() -> None:

@@ -15,6 +15,7 @@ from cluster_upgrader.models import (
     GateStatus,
     K3sClusterUpgradeReport,
     K3sNodeUpgradeReport,
+    K8sAuditReport,
     LxcContainerUpgradeReport,
     LxcUpgradeClusterReport,
     NodeUpgradeReport,
@@ -703,6 +704,101 @@ def summarize_k3s_cluster_upgrade(report: K3sClusterUpgradeReport) -> CompactUpg
     )
 
 
+def summarize_k8s_audit(report: K8sAuditReport) -> CompactUpgradeSummary:
+    """Build a ``CompactUpgradeSummary`` from a read-only ``K8sAuditReport``."""
+    compact_items: list[CompactNodeSummary] = []
+    body_lines: list[str] = []
+
+    if report.k3s:
+        k3s = report.k3s
+        body_lines.append(
+            f"K3s Cluster: {k3s.current_version} ({k3s.node_count} node(s), {k3s.architecture})"
+        )
+        if k3s.patch_update_available and k3s.latest_patch_version:
+            compact_items.append(
+                CompactNodeSummary(
+                    node="k3s/cluster (patch)",
+                    status="patch",
+                    pve_version_change=f"{k3s.current_version} -> {k3s.latest_patch_version}",
+                    upgradable_package_count=1,
+                    key_packages=["k3s"],
+                )
+            )
+            body_lines.append(
+                f"  - K3s patch available: {k3s.current_version} -> {k3s.latest_patch_version}"
+            )
+        if k3s.minor_update_available:
+            target_minor = k3s.next_minor_version or k3s.stable_version
+            compact_items.append(
+                CompactNodeSummary(
+                    node="k3s/cluster (minor)",
+                    status="minor",
+                    pve_version_change=f"{k3s.current_version} -> {target_minor}",
+                    upgradable_package_count=1,
+                    key_packages=["k3s"],
+                )
+            )
+            body_lines.append(
+                f"  - K3s next minor available: {k3s.current_version} -> {target_minor}"
+            )
+
+    outdated = [
+        w
+        for w in report.workloads
+        if w.update_status in ("patch", "minor", "major", "digest_update")
+    ]
+    if outdated:
+        body_lines.append("")
+        body_lines.append("Outdated Kubernetes Workloads:")
+        for item in outdated:
+            change = (
+                f"{item.image} (new digest)"
+                if item.update_status == "digest_update"
+                else f"{item.image} -> {item.latest_tag} ({item.update_status})"
+            )
+            compact_items.append(
+                CompactNodeSummary(
+                    node=f"{item.namespace}/{item.workload_name} [{item.tier}, {item.install_method}]",
+                    status=item.update_status,
+                    pve_version_change=change,
+                    upgradable_package_count=1,
+                    key_packages=[item.container_name],
+                )
+            )
+            body_lines.append(
+                f"  - {item.namespace}/{item.workload_name} ({item.tier}, {item.install_method}): {change}"
+            )
+    else:
+        body_lines.append("")
+        body_lines.append("All audited Kubernetes workloads are up to date.")
+
+    if report.unchecked_count:
+        body_lines.append(f"Unchecked/local images skipped: {report.unchecked_count}")
+
+    if report.updates_available and report.ai_upgrade_prompt:
+        body_lines.append("")
+        body_lines.append("--- Copy-Paste AI Upgrade Prompt ---")
+        body_lines.append(report.ai_upgrade_prompt)
+
+    subject = (
+        f"[cluster-upgrader] K8s Update Advisor: {report.update_count} update(s) available"
+        if report.updates_available
+        else "[cluster-upgrader] K8s Update Advisor: All K8s components up to date"
+    )
+    return CompactUpgradeSummary(
+        timestamp=report.timestamp,
+        scope="k8s_audit",
+        dry_run=True,
+        status="updates_available" if report.updates_available else "up_to_date",
+        updates_pending=report.updates_available,
+        action_required=False,
+        nodes=compact_items,
+        notification_subject=subject,
+        fallback_body="\n".join(body_lines),
+        ai_upgrade_prompt=report.ai_upgrade_prompt,
+    )
+
+
 def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     """Parse any ``cluster-upgrader --json`` report and return a ``CompactUpgradeSummary``."""
     try:
@@ -713,6 +809,8 @@ def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object from cluster-upgrader output.")
 
+    if "workloads" in payload and "ai_upgrade_prompt" in payload:
+        return summarize_k8s_audit(K8sAuditReport.model_validate(payload))
     if "k3s_node_reports" in payload:
         return summarize_k3s_cluster_upgrade(K3sClusterUpgradeReport.model_validate(payload))
     if "vm_reports" in payload:

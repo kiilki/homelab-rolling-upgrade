@@ -438,6 +438,7 @@ class K3sNodeInfo(BaseModel):
     internal_ip: str | None = None
     boot_id: str | None = None
     kubelet_version: str | None = None
+    architecture: str | None = None
 
 
 class CommandResult(BaseModel):
@@ -593,7 +594,7 @@ class CompactUpgradeSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    scope: Literal["node", "cluster", "preflight", "error", "lxc", "vm", "k3s"]
+    scope: Literal["node", "cluster", "preflight", "error", "lxc", "vm", "k3s", "k8s_audit"]
     dry_run: bool
     status: str
     updates_pending: bool = False
@@ -605,6 +606,7 @@ class CompactUpgradeSummary(BaseModel):
     diagnostics: FailureDiagnostics | None = None
     notification_subject: str
     fallback_body: str
+    ai_upgrade_prompt: str | None = None
 
 
 class LxcUpgradePlan(BaseModel):
@@ -758,3 +760,58 @@ class K3sClusterUpgradeReport(BaseModel):
     k3s_node_reports: list[K3sNodeUpgradeReport] = Field(default_factory=list)
     halted_on_node: str | None = None
     diagnostics: FailureDiagnostics | None = None
+
+
+class K3sVersionAudit(BaseModel):
+    """Read-only comparison of live K3s cluster version against upstream channels."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    current_version: str
+    current_channel: str
+    latest_patch_version: str | None = None
+    patch_update_available: bool = False
+    next_minor_channel: str | None = None
+    next_minor_version: str | None = None
+    stable_version: str | None = None
+    minor_update_available: bool = False
+    node_count: int = Field(default=0, ge=0)
+    architecture: str = "amd64"
+
+
+class K8sWorkloadImageAudit(BaseModel):
+    """Read-only update audit for a single container image inside a K8s workload."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    namespace: str
+    workload_kind: str
+    workload_name: str
+    container_name: str
+    tier: Literal["infrastructure", "application"]
+    install_method: Literal["helm", "manifest"]
+    helm_release: str | None = None
+    image: str
+    image_pull_policy: str | None = None
+    tag: str
+    tag_kind: Literal["semver", "floating"]
+    update_status: Literal["up_to_date", "patch", "minor", "major", "digest_update", "unchecked"]
+    latest_tag: str | None = None
+    same_major_latest_tag: str | None = None
+    running_digest: str | None = None
+    remote_digest: str | None = None
+    note: str | None = None
+
+
+class K8sAuditReport(BaseModel):
+    """Top-level read-only JSON report emitted by ``cluster-upgrader audit-k8s --json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    k3s: K3sVersionAudit | None = None
+    workloads: list[K8sWorkloadImageAudit] = Field(default_factory=list)
+    updates_available: bool = False
+    update_count: int = Field(default=0, ge=0)
+    unchecked_count: int = Field(default=0, ge=0)
+    ai_upgrade_prompt: str = ""

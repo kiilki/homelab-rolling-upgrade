@@ -334,13 +334,29 @@ K3s upgrade safety behavior:
 - **SHA256 verification before drain:** Downloads and verifies the official `sha256sum-<arch>.txt` before draining or restarting any node.
 - **Version-verified uncordon:** Waits until `kubectl get node` confirms **both** `Ready=True` **and** `kubeletVersion == target_version` before uncordoning.
 
+### 7. Read-Only Kubernetes Update Advisor (`audit-k8s`)
+
+Inspect live K3s versions (current patch + next minor/`stable`) and in-cluster workload images (pinned semver add-ons like MetalLB/Ceph-CSI + floating-tag apps like Home Assistant/Nginx Proxy Manager/Portainer/Grafana) without making any changes, and generate a sanitized copy-paste AI upgrade prompt:
+
+```bash
+# Full human-readable audit + copy-paste AI upgrade prompt
+$CLI audit-k8s --env-file "$ENV_FILE"
+
+# Print ONLY the copy-paste AI upgrade prompt (no IPs or secrets)
+$CLI audit-k8s --prompt-only --env-file "$ENV_FILE"
+
+# Structured JSON output for n8n/Ollama
+$CLI audit-k8s --json --env-file "$ENV_FILE" | tee ~/k8s-audit.json
+$CLI summarize --input ~/k8s-audit.json
+```
+
 ---
 
 ## Exit Codes
 
 | Exit Code | Meaning | JSON Output Model |
 | :--- | :--- | :--- |
-| `0` | Success (`discover`, `preflight` passed, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, `LxcUpgradeClusterReport`, `VmUpgradeClusterReport`, `K3sClusterUpgradeReport`, or `CompactUpgradeSummary` |
+| `0` | Success (`discover`, `preflight` passed, `audit-k8s`, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, `LxcUpgradeClusterReport`, `VmUpgradeClusterReport`, `K3sClusterUpgradeReport`, `K8sAuditReport`, or `CompactUpgradeSummary` |
 | `1` | Blocked by a preflight safety gate or halted mid-upgrade (`status: "failed"`) | `PreflightReport` or upgrade report with `diagnostics` |
 | `2` | Configuration validation error, summary parse error, or fatal API connectivity/auth error | `CliErrorReport` |
 
@@ -456,6 +472,7 @@ systemctl --user status n8n.service
    - [n8n/workflows/lxc-rolling-upgrade.json](n8n/workflows/lxc-rolling-upgrade.json) — separate maintenance window (Tue 03:00) for serial LXC container OS upgrades (`upgrade-lxcs --no-dry-run`) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure (silent when all LXCs are `up_to_date`).
    - [n8n/workflows/vm-rolling-upgrade.json](n8n/workflows/vm-rolling-upgrade.json) — separate maintenance window (Thu 03:00) for opt-in `auto-upgrade` Linux QEMU VM OS upgrades (`upgrade-vms --no-dry-run`) → wait 75s for Ollama VM boot (with retries) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure (silent when all VMs are `up_to_date`).
    - [n8n/workflows/k3s-rolling-upgrade.json](n8n/workflows/k3s-rolling-upgrade.json) — separate maintenance window (Fri 03:00) for patch-only serial K3s upgrades (`upgrade-k3s --no-dry-run`) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure (silent when all K3s nodes are `up_to_date`).
+   - [n8n/workflows/k8s-update-advisor.json](n8n/workflows/k8s-update-advisor.json) — read-only weekly K8s update advisor (Sat 19:00) running `audit-k8s --json` → Ollama short summary + verbatim copy-paste AI upgrade prompt emailed when updates are waiting (silent when everything is current).
 3. Configure SMTP directly inside the **Send Email** node (**Credential to connect with → Create new credential**):
    - Use your regular email provider's SMTP (e.g., Gmail `smtp.gmail.com`, port `465`, SSL/TLS `On`, with a 16-character App Password).
    - Leave **Client Host Name** blank, and set `NOTIFY_EMAIL_FROM` in `n8n.env` to the same email address you authenticate with.

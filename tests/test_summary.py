@@ -17,6 +17,9 @@ from cluster_upgrader.models import (
     GuestType,
     K3sClusterUpgradeReport,
     K3sNodeUpgradeReport,
+    K3sVersionAudit,
+    K8sAuditReport,
+    K8sWorkloadImageAudit,
     LxcContainerUpgradeReport,
     LxcUpgradeClusterReport,
     MigratedGuestRecord,
@@ -429,3 +432,44 @@ def test_summarize_k3s_cluster_succeeded_and_halted() -> None:
     assert "K3s Nodes:" in summary.fallback_body
     assert "v1.36.4+k3s1 -> v1.36.5+k3s1" in summary.fallback_body
     assert "etcd-snap:pre-upgrade-20261214T030000Z" in summary.fallback_body
+
+
+def test_summarize_k8s_audit_preserves_verbatim_ai_prompt() -> None:
+    audit_report = K8sAuditReport(
+        k3s=K3sVersionAudit(
+            current_version="v1.36.7+k3s1",
+            current_channel="v1.36",
+            latest_patch_version="v1.36.7+k3s1",
+            patch_update_available=False,
+            next_minor_channel="v1.37",
+            next_minor_version="v1.37.1+k3s1",
+            minor_update_available=True,
+            node_count=3,
+        ),
+        workloads=[
+            K8sWorkloadImageAudit(
+                namespace="metallb-system",
+                workload_kind="Deployment",
+                workload_name="controller",
+                container_name="controller",
+                tier="infrastructure",
+                install_method="manifest",
+                image="quay.io/metallb/controller:v0.15.3",
+                tag="v0.15.3",
+                tag_kind="semver",
+                update_status="minor",
+                latest_tag="v0.16.2",
+            )
+        ],
+        updates_available=True,
+        update_count=2,
+        ai_upgrade_prompt="Guided prompt for MetalLB v0.15.3 -> v0.16.2",
+    )
+
+    summary = summarize_any_json(audit_report.model_dump_json())
+    assert summary.scope == "k8s_audit"
+    assert summary.updates_pending is True
+    assert summary.action_required is False
+    assert summary.ai_upgrade_prompt == "Guided prompt for MetalLB v0.15.3 -> v0.16.2"
+    assert "K8s Update Advisor: 2 update(s) available" in summary.notification_subject
+    assert "Copy-Paste AI Upgrade Prompt" in summary.fallback_body

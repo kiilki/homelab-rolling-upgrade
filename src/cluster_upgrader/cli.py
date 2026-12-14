@@ -16,14 +16,16 @@ from cluster_upgrader.config import (
     UpgraderSettings,
     VmSshSettings,
 )
-from cluster_upgrader.k3s_client import K3sClient
+from cluster_upgrader.k3s_client import K3sClient, K3sClientError
 from cluster_upgrader.k3s_upgrader import K3sUpgradeOrchestrator
+from cluster_upgrader.k8s_auditor import K8sClusterAuditor
 from cluster_upgrader.lxc_upgrader import LxcUpgradeOrchestrator
 from cluster_upgrader.models import (
     CliErrorReport,
     ClusterDiscoveryReport,
     ClusterUpgradeReport,
     K3sClusterUpgradeReport,
+    K8sAuditReport,
     LxcUpgradeClusterReport,
     NodeUpgradeReport,
     PreflightReport,
@@ -130,6 +132,12 @@ def build_k3s_orchestrator(
         vm_ssh_settings=vm_ssh,
         progress_callback=progress_callback,
     )
+
+
+def build_k8s_auditor(*, env_file: Path | None = None) -> K8sClusterAuditor:
+    """Assemble the Phase 7 read-only Kubernetes update auditor."""
+    k3s_client = K3sClient(settings=K3sSettings.from_env_file(env_file=env_file))
+    return K8sClusterAuditor(k3s_client=k3s_client)
 
 
 def _parse_csv_list(raw: str | None) -> list[str] | None:
@@ -333,6 +341,36 @@ def _render_k3s_upgrade_text(report: K3sClusterUpgradeReport) -> str:
         lines.append(f"  Reason: {report.diagnostics.error_message}")
         for tip in report.diagnostics.operator_guidance:
             lines.append(f"  * {tip}")
+    return "\n".join(lines)
+
+
+def _render_k8s_audit_text(report: K8sAuditReport) -> str:
+    lines = [
+        f"K8s Update Audit (read-only): {report.update_count} update(s) available, "
+        f"{report.unchecked_count} unchecked/local"
+    ]
+    if report.k3s:
+        k3s = report.k3s
+        lines.append(
+            f"  K3s: {k3s.current_version} (channel={k3s.current_channel}, "
+            f"latest_patch={k3s.latest_patch_version}, "
+            f"next_minor={k3s.next_minor_version or k3s.stable_version})"
+        )
+    lines.append(f"Workloads ({len(report.workloads)}):")
+    for item in report.workloads:
+        target = (
+            f" -> {item.latest_tag}"
+            if item.latest_tag and item.update_status in ("patch", "minor", "major")
+            else ""
+        )
+        lines.append(
+            f"  - [{item.update_status.upper()}] {item.namespace}/{item.workload_name} "
+            f"({item.tier}, {item.install_method}): {item.image}{target}"
+        )
+    if report.updates_available and report.ai_upgrade_prompt:
+        lines.append("")
+        lines.append("=== Copy-Paste AI Upgrade Prompt ===")
+        lines.append(report.ai_upgrade_prompt)
     return "\n".join(lines)
 
 
@@ -831,6 +869,60 @@ def upgrade_k3s_command(
 
     if report.status == UpgradeStatus.FAILED:
         raise typer.Exit(code=1)
+
+
+@app.command("audit-k8s")
+def audit_k8s_command(
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured K8sAuditReport JSON for n8n/Ollama."),
+    ] = False,
+    prompt_only: Annotated[
+        bool,
+        typer.Option(
+            "--prompt-only",
+            help="Print only the ready-to-paste AI upgrade guidance prompt.",
+        ),
+    ] = False,
+    include_kube_system: Annotated[
+        bool,
+        typer.Option(
+            "--include-kube-system",
+            help="Include K3s-bundled kube-system workloads in the image audit.",
+        ),
+    ] = False,
+    skip_namespaces: Annotated[
+        str | None,
+        typer.Option(
+            "--skip-namespaces",
+            help="Optional comma-separated Kubernetes namespaces to exclude.",
+        ),
+    ] = None,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Optional path to a .env file."),
+    ] = None,
+) -> None:
+    """Read-only audit of K3s & workload image updates with a generated AI upgrade prompt."""
+    try:
+        auditor = build_k8s_auditor(env_file=env_file)
+        report = auditor.audit(
+            include_kube_system=include_kube_system,
+            skip_namespaces=_parse_csv_list(skip_namespaces),
+        )
+    except (ValidationError, ValueError) as exc:
+        _emit_error("ConfigurationError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+    except K3sClientError as exc:
+        _emit_error("K3sClientError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    elif prompt_only:
+        typer.echo(report.ai_upgrade_prompt)
+    else:
+        typer.echo(_render_k8s_audit_text(report))
 
 
 @app.command("summarize")
