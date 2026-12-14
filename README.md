@@ -4,6 +4,7 @@ Deterministic Python CLI for safe, serial, zero-downtime rolling upgrades across
 
 - **Execution Plane (this repo):** Deterministic Python CLI (`proxmoxer`, `pydantic`, `typer`, OpenSSH, `kubectl`) that discovers live cluster topology dynamically at runtime.
 - **Control Plane (external):** n8n invokes `cluster-upgrader` on a schedule and sends structured `--json` outputs/diagnostics to local Ollama for triage and notifications. **LLMs never generate or execute raw shell commands against live infrastructure.**
+- **Architecture Deep Dive:** See the full [Technical Architecture White Paper](docs/ARCHITECTURE_WHITEPAPER.md) for system diagrams, all 9 safety invariants, layered upgrade flows, the 7-workflow weekly schedule, and failure-mode recovery tables.
 
 ---
 
