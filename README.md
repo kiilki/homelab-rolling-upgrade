@@ -354,7 +354,7 @@ systemctl --user status n8n.service
 1. Open `http://127.0.0.1:5678` in your browser (or access it cleanly from another workstation via an SSH tunnel without exposing n8n on the LAN: `ssh -L 5678:127.0.0.1:5678 <user>@<external-linux-ip>`, which also avoids Apple Magic Mouse horizontal-scroll canvas drift on Zorin OS).
 2. Import both workflows from this repo (**Workflows → Import from File**):
    - [n8n/workflows/weekly-dry-run-digest.json](n8n/workflows/weekly-dry-run-digest.json) — scheduled weekly dry-run check → Ollama summary → Email + Home Assistant push (silent when all nodes are `up_to_date`).
-   - [n8n/workflows/live-rolling-upgrade.json](n8n/workflows/live-rolling-upgrade.json) — preflight gate → live serial upgrade → wait 45s for Ollama → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure.
+   - [n8n/workflows/live-rolling-upgrade.json](n8n/workflows/live-rolling-upgrade.json) — preflight gate → live serial upgrade → wait 75s for Ollama (with retries) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure.
 3. Configure SMTP directly inside the **Send Email** node (**Credential to connect with → Create new credential**):
    - Use your regular email provider's SMTP (e.g., Gmail `smtp.gmail.com`, port `465`, SSL/TLS `On`, with a 16-character App Password).
    - Leave **Client Host Name** blank, and set `NOTIFY_EMAIL_FROM` in `n8n.env` to the same email address you authenticate with.
