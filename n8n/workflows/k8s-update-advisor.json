@@ -60,7 +60,7 @@
         200
       ],
       "parameters": {
-        "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nconst { fallback_body, ai_upgrade_prompt, ...compactForOllama } = summary;\nreturn [{\n  json: {\n    summary,\n    summary_json: JSON.stringify(compactForOllama, null, 2),\n    should_notify: Boolean(summary.updates_pending || summary.action_required),\n    action_required: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body,\n    ai_upgrade_prompt: ai_upgrade_prompt || ''\n  }\n}];"
+        "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nconst fallbackBody = summary.fallback_body || '';\nconst ollamaInput = fallbackBody.split('--- Copy-Paste AI Upgrade Prompt ---')[0].trim();\nreturn [{\n  json: {\n    summary,\n    ollama_input: ollamaInput,\n    should_notify: Boolean(summary.updates_pending || summary.action_required),\n    action_required: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body: fallbackBody,\n    ai_upgrade_prompt: summary.ai_upgrade_prompt || ''\n  }\n}];"
       }
     },
     {
@@ -112,7 +112,7 @@
         "url": "={{ ($env.OLLAMA_BASE_URL || 'http://ollama.example.lan:11434') + '/api/chat' }}",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL || 'llama3.1:latest', stream: false, options: { num_ctx: 2048, num_predict: 500, temperature: 0.2 }, messages: [{ role: 'system', content: 'You are a concise Kubernetes operations advisor summarizing read-only K8s update audit JSON from cluster-upgrader. Base every statement strictly on the provided JSON. Never invent namespaces, versions, or shell commands. Write at most 150 words grouping updates by risk (patch vs. minor/major) and noting which ones need careful release-note review.' }, { role: 'user', content: 'Summarize these available Kubernetes updates:\\n\\n' + $json.summary_json }] }) }}",
+        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL || 'llama3.1:latest', stream: false, options: { num_ctx: 2048, num_predict: 500, temperature: 0.2 }, messages: [{ role: 'system', content: 'You are a concise Kubernetes operations advisor summarizing a read-only K8s update report. Base every statement strictly on the provided report. Never invent namespaces, versions, or shell commands. Write at most 150 words grouping updates by risk (patch vs. minor/major) and noting which ones need careful release-note review.' }, { role: 'user', content: 'Summarize these available Kubernetes updates:\\n\\n' + $json.ollama_input }] }) }}",
         "options": {
           "timeout": 120000
         }

@@ -60,7 +60,7 @@
         200
       ],
       "parameters": {
-        "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nconst { fallback_body, ai_upgrade_prompt, ...compactForOllama } = summary;\nreturn [{\n  json: {\n    summary,\n    summary_json: JSON.stringify(compactForOllama, null, 2),\n    warn_or_critical: Boolean(summary.updates_pending || summary.action_required),\n    critical: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body,\n    ai_upgrade_prompt: ai_upgrade_prompt || ''\n  }\n}];"
+        "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nconst fallbackBody = summary.fallback_body || '';\nconst ollamaInput = fallbackBody.split('--- Copy-Paste AI Architectural Review Prompt ---')[0].trim();\nreturn [{\n  json: {\n    summary,\n    ollama_input: ollamaInput,\n    warn_or_critical: Boolean(summary.updates_pending || summary.action_required),\n    critical: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body: fallbackBody,\n    ai_upgrade_prompt: summary.ai_upgrade_prompt || ''\n  }\n}];"
       }
     },
     {
@@ -81,7 +81,7 @@
         "url": "={{ ($env.OLLAMA_BASE_URL || 'http://ollama.example.lan:11434') + '/api/chat' }}",
         "sendBody": true,
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL || 'llama3.1:latest', stream: false, options: { num_ctx: 2048, num_predict: 500, temperature: 0.2 }, messages: [{ role: 'system', content: 'You are a concise homelab SRE supervisor summarizing a read-only 7-day cluster-upgrader weekly digest JSON. Base every statement strictly on the provided JSON. Never invent hostnames, VMIDs, errors, or shell commands. Write under 160 words in three short sections: 1. Weekly Heartbeat, 2. Drift & Reliability Findings, 3. Strategic Priorities.' }, { role: 'user', content: 'Summarize this weekly supervisor digest JSON:\\n\\n' + $json.summary_json }] }) }}",
+        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL || 'llama3.1:latest', stream: false, options: { num_ctx: 2048, num_predict: 500, temperature: 0.2 }, messages: [{ role: 'system', content: 'You are a concise homelab SRE supervisor summarizing a read-only 7-day weekly infrastructure report. Base every statement strictly on the provided report. Never invent hostnames, VMIDs, errors, or shell commands. Write under 160 words in three short sections: 1. Weekly Heartbeat, 2. Drift & Reliability Findings, 3. Strategic Priorities (mention major-upgrade/OS backlog items accurately).' }, { role: 'user', content: 'Summarize this 7-day homelab weekly supervisor report:\\n\\n' + $json.ollama_input }] }) }}",
         "options": {
           "timeout": 120000
         }
