@@ -302,13 +302,45 @@ VM safety behavior:
 - **GPU & Ollama post-check:** Verifies `nvidia-smi`, `nvidia_uvm` kernel module, and `ollama.service` after upgrading GPU VMs, halting immediately if a kernel update broke the driver.
 - **Safety guards:** Re-verifies cluster quorum, Ceph `HEALTH_OK`, and active `vzdump` lock before every VM; never starts stopped VMs/templates (Invariant 5); blocks `base-files` major-release jumps (Invariant 9).
 
+### 6. Serial K3s Kubernetes Version Rolling Upgrades (`upgrade-k3s`)
+
+Upgrade K3s cluster nodes strictly serially (**control-plane first, workers second**) using SHA256-verified official K3s release binaries (no `curl | sh`, preserving all custom systemd flags and `/etc/rancher/k3s/config.yaml`):
+
+1. **Add least-privilege K3s sudoers drop-in** on each K3s node (using the same `VM_SSH_USER` from Section 5):
+   ```bash
+   # On each K3s node (replace <user> with VM_SSH_USER):
+   sudo tee /etc/sudoers.d/cluster-upgrader-k3s >/dev/null <<'EOF'
+   <user> ALL=(root) NOPASSWD: /usr/local/bin/k3s etcd-snapshot save *, /usr/bin/install -o root -g root -m 0755 /tmp/k3s-upgrade.bin /usr/local/bin/k3s, /usr/bin/systemctl restart k3s, /usr/bin/systemctl restart k3s-agent
+   EOF
+   sudo chmod 440 /etc/sudoers.d/cluster-upgrader-k3s
+   ```
+2. **Preview with `--dry-run`, then execute live:**
+   ```bash
+   # Auto-discovers latest patch release in your cluster's current K3s minor channel (zero mutations)
+   $CLI upgrade-k3s --dry-run --json -v --env-file "$ENV_FILE" | tee ~/k3s-dryrun.json
+   $CLI summarize --input ~/k3s-dryrun.json
+
+   # Apply safe patch-only rolling upgrade (control-plane first with etcd snapshot, then workers)
+   $CLI upgrade-k3s --no-dry-run --json -v --env-file "$ENV_FILE" | tee ~/k3s-live.json
+   $CLI summarize --input ~/k3s-live.json
+
+   # Optional: explicit manual single-minor-step upgrade after reading Kubernetes release notes
+   $CLI upgrade-k3s --target-version v1.37.1+k3s1 --allow-minor-jump --dry-run --json -v --env-file "$ENV_FILE"
+   ```
+
+K3s upgrade safety behavior:
+- **Patch-only by default (Invariant 9):** Resolves the latest patch in the cluster's active minor channel and blocks minor/major jumps and downgrades automatically.
+- **Pre-upgrade etcd snapshot:** Automatically runs `k3s etcd-snapshot save` on `etcd` nodes before replacing the binary.
+- **SHA256 verification before drain:** Downloads and verifies the official `sha256sum-<arch>.txt` before draining or restarting any node.
+- **Version-verified uncordon:** Waits until `kubectl get node` confirms **both** `Ready=True` **and** `kubeletVersion == target_version` before uncordoning.
+
 ---
 
 ## Exit Codes
 
 | Exit Code | Meaning | JSON Output Model |
 | :--- | :--- | :--- |
-| `0` | Success (`discover`, `preflight` passed, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, `LxcUpgradeClusterReport`, `VmUpgradeClusterReport`, or `CompactUpgradeSummary` |
+| `0` | Success (`discover`, `preflight` passed, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, `LxcUpgradeClusterReport`, `VmUpgradeClusterReport`, `K3sClusterUpgradeReport`, or `CompactUpgradeSummary` |
 | `1` | Blocked by a preflight safety gate or halted mid-upgrade (`status: "failed"`) | `PreflightReport` or upgrade report with `diagnostics` |
 | `2` | Configuration validation error, summary parse error, or fatal API connectivity/auth error | `CliErrorReport` |
 
@@ -423,6 +455,7 @@ systemctl --user status n8n.service
    - [n8n/workflows/live-rolling-upgrade.json](n8n/workflows/live-rolling-upgrade.json) — preflight gate → live serial PVE host upgrade (Sun 03:00) → wait 75s for Ollama (with retries) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure.
    - [n8n/workflows/lxc-rolling-upgrade.json](n8n/workflows/lxc-rolling-upgrade.json) — separate maintenance window (Tue 03:00) for serial LXC container OS upgrades (`upgrade-lxcs --no-dry-run`) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure (silent when all LXCs are `up_to_date`).
    - [n8n/workflows/vm-rolling-upgrade.json](n8n/workflows/vm-rolling-upgrade.json) — separate maintenance window (Thu 03:00) for opt-in `auto-upgrade` Linux QEMU VM OS upgrades (`upgrade-vms --no-dry-run`) → wait 75s for Ollama VM boot (with retries) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure (silent when all VMs are `up_to_date`).
+   - [n8n/workflows/k3s-rolling-upgrade.json](n8n/workflows/k3s-rolling-upgrade.json) — separate maintenance window (Fri 03:00) for patch-only serial K3s upgrades (`upgrade-k3s --no-dry-run`) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure (silent when all K3s nodes are `up_to_date`).
 3. Configure SMTP directly inside the **Send Email** node (**Credential to connect with → Create new credential**):
    - Use your regular email provider's SMTP (e.g., Gmail `smtp.gmail.com`, port `465`, SSL/TLS `On`, with a 16-character App Password).
    - Leave **Client Host Name** blank, and set `NOTIFY_EMAIL_FROM` in `n8n.env` to the same email address you authenticate with.

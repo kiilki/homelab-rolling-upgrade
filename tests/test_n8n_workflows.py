@@ -15,6 +15,7 @@ WORKFLOW_FILES = [
     N8N_DIR / "workflows" / "live-rolling-upgrade.json",
     N8N_DIR / "workflows" / "lxc-rolling-upgrade.json",
     N8N_DIR / "workflows" / "vm-rolling-upgrade.json",
+    N8N_DIR / "workflows" / "k3s-rolling-upgrade.json",
 ]
 
 _PRIVATE_IP_RE = re.compile(
@@ -119,6 +120,23 @@ def test_vm_workflow_runs_upgrade_vms_and_includes_ha_persistent_notification() 
     )
     assert "--no-dry-run" in vm_cmd
     assert "summarize" in vm_cmd
+
+
+def test_k3s_workflow_runs_patch_only_upgrade_k3s_and_includes_ha_persistent_notification() -> None:
+    k3s_path = N8N_DIR / "workflows" / "k3s-rolling-upgrade.json"
+    raw = k3s_path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+
+    assert "persistent_notification/create" in raw
+    exec_nodes = [n for n in data["nodes"] if n["type"] == "n8n-nodes-base.executeCommand"]
+    k3s_cmd = next(
+        n["parameters"]["command"]
+        for n in exec_nodes
+        if "upgrade-k3s" in n["parameters"]["command"]
+    )
+    assert "--no-dry-run" in k3s_cmd
+    assert "--allow-minor-jump" not in k3s_cmd
+    assert "summarize" in k3s_cmd
 
 
 def test_n8n_directory_contains_no_hardcoded_lan_ips_or_tokens() -> None:

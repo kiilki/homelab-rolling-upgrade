@@ -160,3 +160,36 @@ def test_wait_node_ready_waits_for_expected_boot_id_after_fast_reboot() -> None:
     assert info.ready is True
     assert info.boot_id == "boot-new-uuid"
     assert attempts["count"] == 3
+
+
+def test_wait_node_ready_waits_for_expected_kubelet_version() -> None:
+    attempts = {"count": 0}
+
+    def version_transition_runner(cmd: list[str], timeout: int) -> CommandResult:
+        attempts["count"] += 1
+        version = "v1.36.5+k3s1" if attempts["count"] >= 3 else "v1.36.4+k3s1"
+        payload = {
+            "metadata": {"name": "k8s-node-1", "labels": {}},
+            "spec": {"unschedulable": True},
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "nodeInfo": {"kubeletVersion": version},
+            },
+        }
+        return CommandResult(command=cmd, returncode=0, stdout=json.dumps(payload))
+
+    clock = {"now": 0.0}
+    client = K3sClient(
+        runner=version_transition_runner,
+        sleep_fn=lambda s: clock.__setitem__("now", clock["now"] + s),
+        monotonic_fn=lambda: clock["now"],
+    )
+    info = client.wait_node_ready(
+        "k8s-node-1",
+        expected_version="v1.36.5+k3s1",
+        timeout_seconds=30,
+        poll_interval=5.0,
+    )
+    assert info.ready is True
+    assert info.kubelet_version == "v1.36.5+k3s1"
+    assert attempts["count"] == 3

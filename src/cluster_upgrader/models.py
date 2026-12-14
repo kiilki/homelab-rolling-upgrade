@@ -437,6 +437,7 @@ class K3sNodeInfo(BaseModel):
     roles: list[str] = Field(default_factory=list)
     internal_ip: str | None = None
     boot_id: str | None = None
+    kubelet_version: str | None = None
 
 
 class CommandResult(BaseModel):
@@ -592,7 +593,7 @@ class CompactUpgradeSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    scope: Literal["node", "cluster", "preflight", "error", "lxc", "vm"]
+    scope: Literal["node", "cluster", "preflight", "error", "lxc", "vm", "k3s"]
     dry_run: bool
     status: str
     updates_pending: bool = False
@@ -720,4 +721,40 @@ class VmUpgradeClusterReport(BaseModel):
     skipped_stopped_vmids: list[int] = Field(default_factory=list)
     skipped_untagged_vmids: list[int] = Field(default_factory=list)
     halted_on_vmid: int | None = None
+    diagnostics: FailureDiagnostics | None = None
+
+
+class K3sNodeUpgradeReport(BaseModel):
+    """Structured report for a single K3s node binary upgrade run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    node_name: str
+    ssh_host: str | None = None
+    roles: list[str] = Field(default_factory=list)
+    service_name: str | None = None
+    current_version: str | None = None
+    target_version: str | None = None
+    etcd_snapshot_name: str | None = None
+    dry_run: bool
+    status: UpgradeStatus
+    steps: list[UpgradeStepRecord] = Field(default_factory=list)
+    diagnostics: FailureDiagnostics | None = None
+
+
+class K3sClusterUpgradeReport(BaseModel):
+    """Top-level JSON report emitted by ``cluster-upgrader upgrade-k3s --json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    dry_run: bool
+    status: UpgradeStatus
+    channel: str | None = None
+    current_version: str | None = None
+    target_version: str | None = None
+    planned_nodes: list[str] = Field(default_factory=list)
+    k3s_node_reports: list[K3sNodeUpgradeReport] = Field(default_factory=list)
+    halted_on_node: str | None = None
     diagnostics: FailureDiagnostics | None = None

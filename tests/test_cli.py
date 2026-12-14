@@ -10,11 +10,13 @@ from typer.testing import CliRunner
 
 from cluster_upgrader import cli
 from cluster_upgrader.k3s_client import K3sClient
+from cluster_upgrader.k3s_upgrader import K3sUpgradeOrchestrator
 from cluster_upgrader.lxc_upgrader import LxcUpgradeOrchestrator
 from cluster_upgrader.models import (
     CliErrorReport,
     ClusterDiscoveryReport,
     ClusterUpgradeReport,
+    K3sClusterUpgradeReport,
     LxcUpgradeClusterReport,
     NodeUpgradeReport,
     PreflightReport,
@@ -436,3 +438,67 @@ def test_cli_upgrade_vms_dry_run_live_verbose_and_failure(
     fail_report = VmUpgradeClusterReport.model_validate_json(res_fail.stdout)
     assert fail_report.status == UpgradeStatus.FAILED
     assert fail_report.halted_on_vmid == 104
+
+
+def test_cli_upgrade_k3s_dry_run_live_verbose_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import typer
+
+    from cluster_upgrader.config import VmSshSettings
+    from tests.test_k3s_upgrader import (
+        FakeK3sNodeSshRunner,
+        FakeK3sNodeSshSpec,
+        _build_k3s_runner_for_upgrade,
+    )
+
+    def _make_k3s_orch(*, fail_checksum: bool = False, verbose: bool = False) -> K3sUpgradeOrchestrator:
+        api = build_writable_mock_proxmox_api()
+        k3s_runner, host_to_node = _build_k3s_runner_for_upgrade(current_version="v1.36.4+k3s1")
+        target = "v1.36.5+k3s1"
+        specs = {
+            ip: FakeK3sNodeSshSpec(
+                service="k3s" if name == "k8s-node-1" else "k3s-agent",
+                fail_checksum=fail_checksum and name == "k8s-node-1",
+                target_version_after_restart=target,
+            )
+            for ip, name in host_to_node.items()
+        }
+        ssh_runner = FakeK3sNodeSshRunner(specs, k3s_runner, host_to_node)
+        return K3sUpgradeOrchestrator(
+            read_client=ReadOnlyProxmoxClient(api=api),
+            k3s_client=K3sClient(runner=k3s_runner, sleep_fn=lambda _: None),
+            vm_ssh_settings=VmSshSettings(user="ops", use_sudo=True),
+            runner=ssh_runner,
+            channel_resolver=lambda ch: target,
+            progress_callback=(lambda msg: typer.echo(msg, err=True)) if verbose else None,
+        )
+
+    monkeypatch.setattr(
+        cli,
+        "build_k3s_orchestrator",
+        lambda **kwargs: _make_k3s_orch(verbose=bool(kwargs.get("verbose"))),
+    )
+    res_dry = runner.invoke(cli.app, ["upgrade-k3s", "--json"])
+    assert res_dry.exit_code == 0, res_dry.output
+    dry_report = K3sClusterUpgradeReport.model_validate_json(res_dry.stdout)
+    assert dry_report.dry_run is True
+    assert dry_report.status == UpgradeStatus.DRY_RUN
+    assert dry_report.planned_nodes == ["k8s-node-1", "k8s-node-2", "k8s-node-3"]
+
+    res_live = runner.invoke(cli.app, ["upgrade-k3s", "--no-dry-run", "--json", "-v"])
+    assert res_live.exit_code == 0, res_live.output
+    live_report = K3sClusterUpgradeReport.model_validate_json(res_live.stdout)
+    assert live_report.status == UpgradeStatus.SUCCEEDED
+    assert "[k3s/k8s-node-1@" in res_live.stderr
+
+    monkeypatch.setattr(
+        cli,
+        "build_k3s_orchestrator",
+        lambda **kwargs: _make_k3s_orch(fail_checksum=True),
+    )
+    res_fail = runner.invoke(cli.app, ["upgrade-k3s", "--no-dry-run", "--json"])
+    assert res_fail.exit_code == 1
+    fail_report = K3sClusterUpgradeReport.model_validate_json(res_fail.stdout)
+    assert fail_report.status == UpgradeStatus.FAILED
+    assert fail_report.halted_on_node == "k8s-node-1"

@@ -17,11 +17,13 @@ from cluster_upgrader.config import (
     VmSshSettings,
 )
 from cluster_upgrader.k3s_client import K3sClient
+from cluster_upgrader.k3s_upgrader import K3sUpgradeOrchestrator
 from cluster_upgrader.lxc_upgrader import LxcUpgradeOrchestrator
 from cluster_upgrader.models import (
     CliErrorReport,
     ClusterDiscoveryReport,
     ClusterUpgradeReport,
+    K3sClusterUpgradeReport,
     LxcUpgradeClusterReport,
     NodeUpgradeReport,
     PreflightReport,
@@ -107,6 +109,25 @@ def build_vm_orchestrator(
         read_client=read_client,
         vm_ssh_settings=vm_ssh,
         k3s_client=k3s_client,
+        progress_callback=progress_callback,
+    )
+
+
+def build_k3s_orchestrator(
+    *,
+    env_file: Path | None = None,
+    verbose: bool = False,
+) -> K3sUpgradeOrchestrator:
+    """Assemble the Phase 6 serial K3s version upgrade orchestrator from environment settings."""
+    read_client = build_proxmox_client(env_file=env_file)
+    host_ssh = SshSettings.from_env_file(env_file=env_file)
+    vm_ssh = VmSshSettings.from_env_file(env_file=env_file, fallback_key_path=host_ssh.key_path)
+    k3s_client = K3sClient(settings=K3sSettings.from_env_file(env_file=env_file))
+    progress_callback = (lambda msg: typer.echo(msg, err=True)) if verbose else None
+    return K3sUpgradeOrchestrator(
+        read_client=read_client,
+        k3s_client=k3s_client,
+        vm_ssh_settings=vm_ssh,
         progress_callback=progress_callback,
     )
 
@@ -226,42 +247,6 @@ def _render_cluster_upgrade_text(report: ClusterUpgradeReport) -> str:
     return "\n".join(lines)
 
 
-def _render_vm_upgrade_text(report: VmUpgradeClusterReport) -> str:
-    mode = "DRY-RUN" if report.dry_run else "EXECUTE"
-    lines = [
-        f"Linux VM Rolling Upgrade [{mode}]: {report.status.value.upper()} "
-        f"(planned={report.planned_vmids})"
-    ]
-    for item in report.vm_reports:
-        flags: list[str] = []
-        if item.rebooted:
-            flags.append("rebooted=True")
-        if item.k3s_node_name:
-            flags.append(f"k3s={item.k3s_node_name}")
-        if item.gpu_verified is not None:
-            flags.append(f"gpu={item.gpu_verified}")
-        if item.ollama_verified is not None:
-            flags.append(f"ollama={item.ollama_verified}")
-        suffix = f" ({', '.join(flags)})" if flags else ""
-        lines.append(
-            f"  - vm/{item.vmid} ({item.name}@{item.node}): {item.status.value.upper()}{suffix}"
-        )
-    if report.skipped_stopped_vmids:
-        lines.append(f"Skipped pre-stopped/template VMs: {report.skipped_stopped_vmids}")
-    if report.skipped_untagged_vmids:
-        lines.append(
-            f"Skipped untagged VMs (missing '{report.required_tag}'): "
-            f"{report.skipped_untagged_vmids}"
-        )
-    if report.halted_on_vmid is not None:
-        lines.append(f"HALTED ON VM: {report.halted_on_vmid}")
-    if report.diagnostics is not None:
-        lines.append(f"  Reason: {report.diagnostics.error_message}")
-        for tip in report.diagnostics.operator_guidance:
-            lines.append(f"  * {tip}")
-    return "\n".join(lines)
-
-
 def _render_lxc_upgrade_text(report: LxcUpgradeClusterReport) -> str:
     mode = "DRY-RUN" if report.dry_run else "EXECUTE"
     lines = [
@@ -313,6 +298,37 @@ def _render_vm_upgrade_text(report: VmUpgradeClusterReport) -> str:
         )
     if report.halted_on_vmid is not None:
         lines.append(f"HALTED ON VM: {report.halted_on_vmid}")
+    if report.diagnostics is not None:
+        lines.append(f"  Reason: {report.diagnostics.error_message}")
+        for tip in report.diagnostics.operator_guidance:
+            lines.append(f"  * {tip}")
+    return "\n".join(lines)
+
+
+def _render_k3s_upgrade_text(report: K3sClusterUpgradeReport) -> str:
+    mode = "DRY-RUN" if report.dry_run else "EXECUTE"
+    ver_note = (
+        f" ({report.current_version} -> {report.target_version})"
+        if report.current_version and report.target_version
+        else ""
+    )
+    lines = [
+        f"K3s Rolling Upgrade [{mode}]: {report.status.value.upper()}{ver_note} "
+        f"(order={report.planned_nodes})"
+    ]
+    for item in report.k3s_node_reports:
+        extras: list[str] = []
+        if item.service_name:
+            extras.append(item.service_name)
+        if item.etcd_snapshot_name:
+            extras.append(f"etcd_snap={item.etcd_snapshot_name}")
+        suffix = f" ({', '.join(extras)})" if extras else ""
+        lines.append(
+            f"  - {item.node_name}: {item.status.value.upper()} "
+            f"[{item.current_version} -> {item.target_version}]{suffix}"
+        )
+    if report.halted_on_node:
+        lines.append(f"HALTED ON K3S NODE: {report.halted_on_node}")
     if report.diagnostics is not None:
         lines.append(f"  Reason: {report.diagnostics.error_message}")
         for tip in report.diagnostics.operator_guidance:
@@ -740,6 +756,78 @@ def upgrade_vms_command(
         typer.echo(report.model_dump_json(indent=2))
     else:
         typer.echo(_render_vm_upgrade_text(report))
+
+    if report.status == UpgradeStatus.FAILED:
+        raise typer.Exit(code=1)
+
+
+@app.command("upgrade-k3s")
+def upgrade_k3s_command(
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run/--no-dry-run",
+            help="Plan and validate without mutating K3s nodes (defaults to --dry-run).",
+        ),
+    ] = True,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured Pydantic JSON for n8n/Ollama."),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "-v",
+            "--verbose",
+            help="Stream live timestamped step progress to stderr (keeps --json stdout clean).",
+        ),
+    ] = False,
+    target_version: Annotated[
+        str | None,
+        typer.Option(
+            "--target-version",
+            help="Optional explicit K3s version tag (e.g. v1.36.5+k3s1). Defaults to latest patch in current minor channel.",
+        ),
+    ] = None,
+    allow_minor_jump: Annotated[
+        bool,
+        typer.Option(
+            "--allow-minor-jump",
+            help="Permit a single +1 Kubernetes minor version step (manual upgrades only).",
+        ),
+    ] = False,
+    skip_etcd_snapshot: Annotated[
+        bool,
+        typer.Option(
+            "--skip-etcd-snapshot",
+            help="Skip automatic pre-upgrade k3s etcd-snapshot save on etcd nodes.",
+        ),
+    ] = False,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Optional path to a .env file."),
+    ] = None,
+) -> None:
+    """Serially upgrade K3s nodes (control-plane first, workers second) with SHA256 verification."""
+    try:
+        orchestrator = build_k3s_orchestrator(env_file=env_file, verbose=verbose)
+        report = orchestrator.upgrade_k3s(
+            dry_run=dry_run,
+            target_version=target_version,
+            allow_minor_jump=allow_minor_jump,
+            skip_etcd_snapshot=skip_etcd_snapshot,
+        )
+    except (ValidationError, ValueError) as exc:
+        _emit_error("ConfigurationError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+    except ProxmoxClientError as exc:
+        _emit_error("ProxmoxClientError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo(_render_k3s_upgrade_text(report))
 
     if report.status == UpgradeStatus.FAILED:
         raise typer.Exit(code=1)

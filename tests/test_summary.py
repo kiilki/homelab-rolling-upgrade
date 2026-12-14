@@ -15,6 +15,8 @@ from cluster_upgrader.models import (
     CompactUpgradeSummary,
     FailureDiagnostics,
     GuestType,
+    K3sClusterUpgradeReport,
+    K3sNodeUpgradeReport,
     LxcContainerUpgradeReport,
     LxcUpgradeClusterReport,
     MigratedGuestRecord,
@@ -384,3 +386,46 @@ def test_summarize_vm_cluster_succeeded_and_halted() -> None:
     assert "VM Rolling Upgrade SUCCEEDED" in summary.notification_subject
     assert "VMs:" in summary.fallback_body
     assert "Skipped untagged VMs" in summary.fallback_body
+
+
+def test_summarize_k3s_cluster_succeeded_and_halted() -> None:
+    t0 = datetime(2026, 12, 14, 3, 0, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(seconds=35)
+    cp_node = K3sNodeUpgradeReport(
+        node_name="k8s-node-1",
+        ssh_host="198.51.100.51",
+        roles=["control-plane", "etcd"],
+        service_name="k3s",
+        current_version="v1.36.4+k3s1",
+        target_version="v1.36.5+k3s1",
+        etcd_snapshot_name="pre-upgrade-20261214T030000Z",
+        dry_run=False,
+        status=UpgradeStatus.SUCCEEDED,
+        steps=[
+            UpgradeStepRecord(
+                step="drain_upgrade_and_verify",
+                status=StepStatus.OK,
+                started_at=t0,
+                finished_at=t1,
+                message="Upgraded",
+            )
+        ],
+    )
+    report = K3sClusterUpgradeReport(
+        dry_run=False,
+        status=UpgradeStatus.SUCCEEDED,
+        channel="v1.36",
+        current_version="v1.36.4+k3s1",
+        target_version="v1.36.5+k3s1",
+        planned_nodes=["k8s-node-1"],
+        k3s_node_reports=[cp_node],
+    )
+    summary = summarize_any_json(report.model_dump_json())
+    assert summary.scope == "k3s"
+    assert summary.status == "succeeded"
+    assert summary.updates_pending is True
+    assert summary.action_required is False
+    assert "K3s Rolling Upgrade SUCCEEDED" in summary.notification_subject
+    assert "K3s Nodes:" in summary.fallback_body
+    assert "v1.36.4+k3s1 -> v1.36.5+k3s1" in summary.fallback_body
+    assert "etcd-snap:pre-upgrade-20261214T030000Z" in summary.fallback_body

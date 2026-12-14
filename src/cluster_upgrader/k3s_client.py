@@ -72,6 +72,8 @@ def _parse_k3s_node(item: dict[str, Any]) -> K3sNodeInfo:
     node_info = status.get("nodeInfo") or {}
     raw_boot_id = node_info.get("bootID") if isinstance(node_info, dict) else None
     boot_id = str(raw_boot_id).strip() if raw_boot_id else None
+    raw_kubelet_ver = node_info.get("kubeletVersion") if isinstance(node_info, dict) else None
+    kubelet_version = str(raw_kubelet_ver).strip() if raw_kubelet_ver else None
 
     return K3sNodeInfo(
         name=name,
@@ -80,6 +82,7 @@ def _parse_k3s_node(item: dict[str, Any]) -> K3sNodeInfo:
         roles=roles,
         internal_ip=internal_ip,
         boot_id=boot_id,
+        kubelet_version=kubelet_version,
     )
 
 
@@ -202,10 +205,11 @@ class K3sClient:
         node_name: str,
         *,
         expected_boot_id: str | None = None,
+        expected_version: str | None = None,
         timeout_seconds: int | None = None,
         poll_interval: float = 5.0,
     ) -> K3sNodeInfo:
-        """Poll a K3s node until ``Ready == True`` (and optional ``bootID`` matches)."""
+        """Poll a K3s node until ``Ready == True`` (and optional ``bootID`` / ``kubeletVersion`` match)."""
         effective_timeout = (
             timeout_seconds
             if timeout_seconds is not None
@@ -223,6 +227,11 @@ class K3sClient:
                     last_error = (
                         f"node '{node_name}' still reporting stale bootID "
                         f"{info.boot_id!r} (expected {expected_boot_id!r})"
+                    )
+                elif expected_version is not None and info.kubelet_version != expected_version:
+                    last_error = (
+                        f"node '{node_name}' still reporting kubeletVersion "
+                        f"{info.kubelet_version!r} (expected {expected_version!r})"
                     )
                 else:
                     return info

@@ -13,6 +13,8 @@ from cluster_upgrader.models import (
     CompactUpgradeSummary,
     FailureDiagnostics,
     GateStatus,
+    K3sClusterUpgradeReport,
+    K3sNodeUpgradeReport,
     LxcContainerUpgradeReport,
     LxcUpgradeClusterReport,
     NodeUpgradeReport,
@@ -217,6 +219,38 @@ def summarize_vm_guest_report(report: VmGuestUpgradeReport) -> CompactNodeSummar
     )
 
 
+def summarize_k3s_node_report(report: K3sNodeUpgradeReport) -> CompactNodeSummary:
+    """Compact a single ``K3sNodeUpgradeReport`` into a token-efficient summary."""
+    version_parts: list[str] = []
+    has_change = bool(
+        report.current_version
+        and report.target_version
+        and report.current_version != report.target_version
+    )
+    if report.current_version and report.target_version:
+        if has_change:
+            version_parts.append(f"{report.current_version} -> {report.target_version}")
+        else:
+            version_parts.append(f"{report.current_version} (unchanged)")
+    elif report.current_version:
+        version_parts.append(report.current_version)
+    if report.service_name:
+        version_parts.append(report.service_name)
+    if report.etcd_snapshot_name:
+        version_parts.append(f"etcd-snap:{report.etcd_snapshot_name}")
+
+    return CompactNodeSummary(
+        node=report.node_name,
+        status=report.status.value,
+        duration_seconds=_compute_steps_duration(report.steps),
+        pve_version_change=" | ".join(version_parts) if version_parts else None,
+        upgradable_package_count=1 if has_change else 0,
+        key_packages=["k3s"] if has_change else [],
+        failed_step=report.diagnostics.failed_step if report.diagnostics else None,
+        error_message=report.diagnostics.error_message if report.diagnostics else None,
+    )
+
+
 def render_notification_subject(
     *,
     scope: str,
@@ -236,6 +270,10 @@ def render_notification_subject(
         mode = "VM Dry-Run" if dry_run else "VM Rolling Upgrade"
         unit = "VM(s)"
         all_plural = "VMs"
+    elif scope == "k3s":
+        mode = "K3s Dry-Run" if dry_run else "K3s Rolling Upgrade"
+        unit = "K3s node(s)"
+        all_plural = "K3s nodes"
     else:
         mode = "Dry-Run" if dry_run else "Rolling Upgrade"
         unit = "node(s)"
@@ -269,34 +307,39 @@ def render_fallback_body(
     mode = "DRY-RUN" if dry_run else "LIVE EXECUTE"
     is_lxc = scope == "lxc"
     is_vm = scope == "vm"
-    is_guest_scope = is_lxc or is_vm
+    is_k3s = scope == "k3s"
+    is_non_pve_scope = is_lxc or is_vm or is_k3s
     lines = [
         f"Outcome: {status.upper()} ({scope}, {mode})",
         f"Duration: {total_duration_seconds:.1f}s",
     ]
     if halted_on_node:
-        target_label = "container" if is_lxc else ("VM" if is_vm else "node")
+        target_label = "container" if is_lxc else ("VM" if is_vm else ("K3s node" if is_k3s else "node"))
         lines.append(f"Halted on {target_label}: {halted_on_node}")
 
     if nodes:
         lines.append("")
-        lines.append("Containers:" if is_lxc else ("VMs:" if is_vm else "Nodes:"))
+        lines.append(
+            "Containers:"
+            if is_lxc
+            else ("VMs:" if is_vm else ("K3s Nodes:" if is_k3s else "Nodes:"))
+        )
         for item in nodes:
             parts = [f"{item.node}: {item.status.upper()}"]
             if item.pve_version_change:
                 parts.append(
-                    item.pve_version_change if is_guest_scope else f"PVE {item.pve_version_change}"
+                    item.pve_version_change if is_non_pve_scope else f"PVE {item.pve_version_change}"
                 )
-            if item.upgradable_package_count:
+            if item.upgradable_package_count and not is_k3s:
                 parts.append(f"{item.upgradable_package_count} pkg(s)")
             if item.reboot_required:
                 parts.append("restart" if is_lxc else "reboot")
             if item.migrated_guests:
                 parts.append(f"migrated={', '.join(item.migrated_guests)}")
-            if item.restarted_vmids and not is_guest_scope:
+            if item.restarted_vmids and not is_non_pve_scope:
                 parts.append(f"restarted={item.restarted_vmids}")
             lines.append("  - " + " | ".join(parts))
-            if item.key_packages:
+            if item.key_packages and not is_k3s:
                 lines.append(f"    key packages: {', '.join(item.key_packages)}")
 
     if extra_lines:
@@ -611,6 +654,55 @@ def summarize_vm_cluster_upgrade(report: VmUpgradeClusterReport) -> CompactUpgra
     )
 
 
+def summarize_k3s_cluster_upgrade(report: K3sClusterUpgradeReport) -> CompactUpgradeSummary:
+    """Build a ``CompactUpgradeSummary`` from a ``K3sClusterUpgradeReport``."""
+    node_summaries = [summarize_k3s_node_report(nr) for nr in report.k3s_node_reports]
+    total_duration = round(sum(n.duration_seconds for n in node_summaries), 1)
+    updates_pending = any(n.upgradable_package_count > 0 for n in node_summaries)
+    action_required = report.status == UpgradeStatus.FAILED
+
+    extra_lines: list[str] = []
+    if report.channel and report.current_version and report.target_version:
+        extra_lines.append(
+            f"K3s channel: {report.channel} ({report.current_version} -> {report.target_version})"
+        )
+
+    subject = render_notification_subject(
+        scope="k3s",
+        dry_run=report.dry_run,
+        status=report.status.value,
+        updates_pending=updates_pending,
+        action_required=action_required,
+        node_count=len(node_summaries) or len(report.planned_nodes),
+        halted_on_node=report.halted_on_node,
+    )
+    body = render_fallback_body(
+        scope="k3s",
+        dry_run=report.dry_run,
+        status=report.status.value,
+        total_duration_seconds=total_duration,
+        nodes=node_summaries,
+        halted_on_node=report.halted_on_node,
+        diagnostics=report.diagnostics,
+        extra_lines=extra_lines or None,
+    )
+    return CompactUpgradeSummary(
+        timestamp=report.timestamp,
+        scope="k3s",
+        dry_run=report.dry_run,
+        status=report.status.value,
+        updates_pending=updates_pending,
+        action_required=action_required,
+        total_duration_seconds=total_duration,
+        planned_order=list(report.planned_nodes),
+        nodes=node_summaries,
+        halted_on_node=report.halted_on_node,
+        diagnostics=report.diagnostics,
+        notification_subject=subject,
+        fallback_body=body,
+    )
+
+
 def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     """Parse any ``cluster-upgrader --json`` report and return a ``CompactUpgradeSummary``."""
     try:
@@ -621,6 +713,8 @@ def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object from cluster-upgrader output.")
 
+    if "k3s_node_reports" in payload:
+        return summarize_k3s_cluster_upgrade(K3sClusterUpgradeReport.model_validate(payload))
     if "vm_reports" in payload:
         return summarize_vm_cluster_upgrade(VmUpgradeClusterReport.model_validate(payload))
     if "container_reports" in payload:

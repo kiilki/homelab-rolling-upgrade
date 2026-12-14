@@ -1,0 +1,367 @@
+{
+  "name": "Homelab Rolling Upgrade - K3s Kubernetes Patches (Serial)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "55555555-5555-4555-8555-555555555501",
+      "name": "Weekly K3s Window (Fri 03:00)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        100,
+        120
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                5
+              ],
+              "triggerAtHour": 3,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555502",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        100,
+        280
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555503",
+      "name": "Run Serial K3s Patch Upgrade & Summarize",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        340,
+        200
+      ],
+      "parameters": {
+        "command": "bash -c 'set -o pipefail; CLI=\"${CLUSTER_UPGRADER_BIN:-$HOME/homelab-rolling-upgrade/.venv/bin/cluster-upgrader}\"; ENV_FILE=\"${CLUSTER_UPGRADER_ENV_FILE:-$HOME/.config/cluster-upgrader/proxmox.env}\"; RUNS_DIR=\"${CLUSTER_UPGRADER_RUNS_DIR:-$HOME/.local/state/cluster-upgrader/runs}\"; mkdir -p \"$RUNS_DIR\"; OUT=\"$RUNS_DIR/k3s-$(date -u +%Y%m%dT%H%M%SZ).json\"; set +e; \"$CLI\" upgrade-k3s --no-dry-run --json --env-file \"$ENV_FILE\" > \"$OUT\"; set -e; \"$CLI\" summarize --input \"$OUT\" --json'"
+      }
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555504",
+      "name": "Parse K3s Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        580,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nconst { fallback_body, ...compactForOllama } = summary;\nreturn [{\n  json: {\n    summary,\n    summary_json: JSON.stringify(compactForOllama, null, 2),\n    should_notify: Boolean(summary.updates_pending || summary.action_required || summary.status === 'succeeded'),\n    action_required: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body\n  }\n}];"
+      }
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555505",
+      "name": "Updates Applied or Action Required?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        820,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-k3s-notify",
+              "leftValue": "={{ $json.should_notify }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555506",
+      "name": "Ollama Summary (Fallback Safe)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        340,
+        520
+      ],
+      "continueOnFail": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.OLLAMA_BASE_URL || 'http://ollama.example.lan:11434') + '/api/chat' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL || 'llama3.1:latest', stream: false, options: { num_ctx: 2048, num_predict: 500, temperature: 0.2 }, messages: [{ role: 'system', content: 'You are a concise homelab infrastructure operations assistant summarizing deterministic K3s Kubernetes rolling upgrade JSON reports produced by cluster-upgrader. Base every statement strictly on the provided JSON. Never invent node names, K3s versions, snapshot names, or shell commands. Keep the response under 200 words in three short sections: 1. Outcome, 2. K3s Node Summary (include version transition and etcd snapshot if taken), 3. Operator Action (include exact failed_step, halted_on_node, cordoned_k3s_nodes, error_message, and operator_guidance when action_required is true).' }, { role: 'user', content: 'Summarize this cluster-upgrader K3s compact JSON report:\\n\\n' + $json.summary_json }] }) }}",
+        "options": {
+          "timeout": 120000
+        }
+      }
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555507",
+      "name": "Compose Notification (With Fallback)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        580,
+        520
+      ],
+      "parameters": {
+        "jsCode": "const parsed = $('Parse K3s Summary').first().json;\nconst ollamaResp = $input.first().json || {};\nconst ollamaText = ollamaResp?.message?.content?.trim();\nconst usedOllama = Boolean(ollamaText);\nconst body = usedOllama\n  ? ollamaText\n  : `[Ollama unavailable - deterministic fallback]\\n\\n${parsed.fallback_body}`;\n\nreturn [{\n  json: {\n    subject: parsed.notification_subject,\n    body,\n    action_required: parsed.action_required,\n    used_ollama: usedOllama\n  }\n}];"
+      }
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555508",
+      "name": "Send Email Report",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        820,
+        400
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.NOTIFY_EMAIL_FROM || 'upgrader@example.lan' }}",
+        "toEmail": "={{ $env.NOTIFY_EMAIL_TO || 'admin@example.lan' }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.body }}"
+      }
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555509",
+      "name": "Home Assistant Mobile Push",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        820,
+        540
+      ],
+      "continueOnFail": true,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.HA_BASE_URL || 'http://homeassistant.example.lan:8123') + '/api/services/notify/' + ($env.HA_NOTIFY_SERVICE || 'notify') }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + ($env.HA_LONG_LIVED_TOKEN || '') }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ title: $json.subject, message: $json.body }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      }
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555510",
+      "name": "Action Required (Pin on HA Dashboard)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        820,
+        680
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-k3s-action-req",
+              "leftValue": "={{ $json.action_required }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "55555555-5555-4555-8555-555555555511",
+      "name": "Home Assistant Persistent Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        680
+      ],
+      "continueOnFail": true,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.HA_BASE_URL || 'http://homeassistant.example.lan:8123') + '/api/services/persistent_notification/create' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + ($env.HA_LONG_LIVED_TOKEN || '') }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ notification_id: 'cluster_upgrader_k3s_alert', title: $json.subject, message: $json.body }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Weekly K3s Window (Fri 03:00)": {
+      "main": [
+        [
+          {
+            "node": "Run Serial K3s Patch Upgrade & Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Run Serial K3s Patch Upgrade & Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Serial K3s Patch Upgrade & Summarize": {
+      "main": [
+        [
+          {
+            "node": "Parse K3s Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse K3s Summary": {
+      "main": [
+        [
+          {
+            "node": "Updates Applied or Action Required?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Updates Applied or Action Required?": {
+      "main": [
+        [
+          {
+            "node": "Ollama Summary (Fallback Safe)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Ollama Summary (Fallback Safe)": {
+      "main": [
+        [
+          {
+            "node": "Compose Notification (With Fallback)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose Notification (With Fallback)": {
+      "main": [
+        [
+          {
+            "node": "Send Email Report",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Home Assistant Mobile Push",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Action Required (Pin on HA Dashboard)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Action Required (Pin on HA Dashboard)?": {
+      "main": [
+        [
+          {
+            "node": "Home Assistant Persistent Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "homelab"
+    },
+    {
+      "name": "cluster-upgrader"
+    },
+    {
+      "name": "k3s"
+    }
+  ]
+}
