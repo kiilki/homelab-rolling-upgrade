@@ -230,3 +230,26 @@ def test_api_failure_raises_proxmox_client_error() -> None:
 
     with pytest.raises(ProxmoxClientError, match="connection refused"):
         client.get_cluster_quorum()
+
+
+def test_get_guest_agent_ipv4_filters_loopback_and_docker_interfaces() -> None:
+    api = build_mock_proxmox_api()
+    api._routes["/nodes/pve-calc/qemu/301/agent/network-get-interfaces"] = {
+        "result": [
+            {"name": "lo", "ip-addresses": [{"ip-address": "127.0.0.1", "ip-address-type": "ipv4"}]},
+            {"name": "docker0", "ip-addresses": [{"ip-address": "172.17.0.1", "ip-address-type": "ipv4"}]},
+            {"name": "cni0", "ip-addresses": [{"ip-address": "10.42.0.1", "ip-address-type": "ipv4"}]},
+            {
+                "name": "ens18",
+                "ip-addresses": [
+                    {"ip-address": "fe80::1", "ip-address-type": "ipv6"},
+                    {"ip-address": "198.51.100.26", "ip-address-type": "ipv4"},
+                ],
+            },
+        ]
+    }
+    client = ReadOnlyProxmoxClient(api=api)
+
+    assert client.get_guest_agent_ipv4("pve-calc", 301) == "198.51.100.26"
+    # Missing/disabled agent returns None cleanly without raising
+    assert client.get_guest_agent_ipv4("pve1", 101) is None

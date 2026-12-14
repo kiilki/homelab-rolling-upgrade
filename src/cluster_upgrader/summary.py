@@ -19,6 +19,8 @@ from cluster_upgrader.models import (
     PreflightReport,
     UpgradeStatus,
     UpgradeStepRecord,
+    VmGuestUpgradeReport,
+    VmUpgradeClusterReport,
 )
 
 _KEY_PACKAGE_PREFIXES = (
@@ -51,6 +53,20 @@ _LXC_KEY_PACKAGE_PREFIXES = (
     "openssh",
 )
 
+_VM_KEY_PACKAGE_PREFIXES = (
+    "linux-image-",
+    "linux-headers-",
+    "nvidia-",
+    "base-files",
+    "openssl",
+    "libc6",
+    "systemd",
+    "containerd",
+    "docker-",
+    "openssh",
+    "qemu-guest-agent",
+)
+
 
 def _filter_key_packages(packages: list[str]) -> list[str]:
     return [pkg for pkg in packages if pkg.startswith(_KEY_PACKAGE_PREFIXES)]
@@ -58,6 +74,10 @@ def _filter_key_packages(packages: list[str]) -> list[str]:
 
 def _filter_lxc_key_packages(packages: list[str]) -> list[str]:
     return [pkg for pkg in packages if pkg.startswith(_LXC_KEY_PACKAGE_PREFIXES)]
+
+
+def _filter_vm_key_packages(packages: list[str]) -> list[str]:
+    return [pkg for pkg in packages if pkg.startswith(_VM_KEY_PACKAGE_PREFIXES)]
 
 
 def _compute_steps_duration(steps: list[UpgradeStepRecord]) -> float:
@@ -74,9 +94,9 @@ def _extract_kernel_change(details: dict[str, Any], packages: list[str]) -> str 
     new_kernel_pkgs = [
         pkg
         for pkg in packages
-        if pkg.startswith(("proxmox-kernel-", "pve-kernel-"))
+        if pkg.startswith(("proxmox-kernel-", "pve-kernel-", "linux-image-"))
         and any(char.isdigit() for char in pkg)
-        and pkg.count("-") >= 3
+        and pkg.count("-") >= 2
     ]
     if running and new_kernel_pkgs:
         return f"{running} -> {new_kernel_pkgs[-1]}"
@@ -162,6 +182,41 @@ def summarize_lxc_container_report(report: LxcContainerUpgradeReport) -> Compact
     )
 
 
+def summarize_vm_guest_report(report: VmGuestUpgradeReport) -> CompactNodeSummary:
+    """Compact a single ``VmGuestUpgradeReport`` into a token-efficient summary."""
+    inspect_step = next((s for s in report.steps if s.step == "inspect_vm_upgrade"), None)
+    details = inspect_step.details if inspect_step is not None else {}
+
+    packages = [str(p) for p in details.get("upgradable_packages") or []]
+    os_id = details.get("os_id")
+    os_ver = details.get("os_version_id")
+    label_parts: list[str] = []
+    if os_id and os_ver:
+        label_parts.append(f"{os_id} {os_ver}")
+    elif os_id:
+        label_parts.append(str(os_id))
+    if report.k3s_node_name:
+        label_parts.append(f"K3s:{report.k3s_node_name}")
+    if report.gpu_verified is True:
+        label_parts.append("GPU OK")
+    if report.ollama_verified is True:
+        label_parts.append("Ollama OK")
+
+    return CompactNodeSummary(
+        node=f"vm/{report.vmid} ({report.name}@{report.node})",
+        status=report.status.value,
+        duration_seconds=_compute_steps_duration(report.steps),
+        pve_version_change=" | ".join(label_parts) if label_parts else None,
+        kernel_change=_extract_kernel_change(details, packages),
+        upgradable_package_count=len(packages),
+        key_packages=_filter_vm_key_packages(packages),
+        reboot_required=bool(details.get("reboot_required", False) or report.rebooted),
+        restarted_vmids=[report.vmid] if report.rebooted else [],
+        failed_step=report.diagnostics.failed_step if report.diagnostics else None,
+        error_message=report.diagnostics.error_message if report.diagnostics else None,
+    )
+
+
 def render_notification_subject(
     *,
     scope: str,
@@ -173,11 +228,14 @@ def render_notification_subject(
     halted_on_node: str | None,
 ) -> str:
     """Build a concise, deterministic subject/title for Email and Home Assistant."""
-    is_lxc = scope == "lxc"
-    if is_lxc:
+    if scope == "lxc":
         mode = "LXC Dry-Run" if dry_run else "LXC Rolling Upgrade"
         unit = "LXC(s)"
         all_plural = "LXCs"
+    elif scope == "vm":
+        mode = "VM Dry-Run" if dry_run else "VM Rolling Upgrade"
+        unit = "VM(s)"
+        all_plural = "VMs"
     else:
         mode = "Dry-Run" if dry_run else "Rolling Upgrade"
         unit = "node(s)"
@@ -210,22 +268,24 @@ def render_fallback_body(
     """Render a clean deterministic notification body used when Ollama is unreachable."""
     mode = "DRY-RUN" if dry_run else "LIVE EXECUTE"
     is_lxc = scope == "lxc"
+    is_vm = scope == "vm"
+    is_guest_scope = is_lxc or is_vm
     lines = [
         f"Outcome: {status.upper()} ({scope}, {mode})",
         f"Duration: {total_duration_seconds:.1f}s",
     ]
     if halted_on_node:
-        target_label = "container" if is_lxc else "node"
+        target_label = "container" if is_lxc else ("VM" if is_vm else "node")
         lines.append(f"Halted on {target_label}: {halted_on_node}")
 
     if nodes:
         lines.append("")
-        lines.append("Containers:" if is_lxc else "Nodes:")
+        lines.append("Containers:" if is_lxc else ("VMs:" if is_vm else "Nodes:"))
         for item in nodes:
             parts = [f"{item.node}: {item.status.upper()}"]
             if item.pve_version_change:
                 parts.append(
-                    item.pve_version_change if is_lxc else f"PVE {item.pve_version_change}"
+                    item.pve_version_change if is_guest_scope else f"PVE {item.pve_version_change}"
                 )
             if item.upgradable_package_count:
                 parts.append(f"{item.upgradable_package_count} pkg(s)")
@@ -233,7 +293,7 @@ def render_fallback_body(
                 parts.append("restart" if is_lxc else "reboot")
             if item.migrated_guests:
                 parts.append(f"migrated={', '.join(item.migrated_guests)}")
-            if item.restarted_vmids and not is_lxc:
+            if item.restarted_vmids and not is_guest_scope:
                 parts.append(f"restarted={item.restarted_vmids}")
             lines.append("  - " + " | ".join(parts))
             if item.key_packages:
@@ -493,6 +553,64 @@ def summarize_lxc_cluster_upgrade(report: LxcUpgradeClusterReport) -> CompactUpg
     )
 
 
+def summarize_vm_cluster_upgrade(report: VmUpgradeClusterReport) -> CompactUpgradeSummary:
+    """Build a ``CompactUpgradeSummary`` from a ``VmUpgradeClusterReport``."""
+    vm_summaries = [summarize_vm_guest_report(vr) for vr in report.vm_reports]
+    total_duration = round(sum(v.duration_seconds for v in vm_summaries), 1)
+    updates_pending = any(
+        v.upgradable_package_count > 0 or v.reboot_required for v in vm_summaries
+    )
+    action_required = report.status == UpgradeStatus.FAILED
+    halted_label = f"vm/{report.halted_on_vmid}" if report.halted_on_vmid is not None else None
+    planned_order = [f"vm/{vid}" for vid in report.planned_vmids]
+
+    extra_lines: list[str] = []
+    if report.skipped_stopped_vmids:
+        extra_lines.append(
+            f"Skipped pre-stopped/template VMs (Invariant 5): {report.skipped_stopped_vmids}"
+        )
+    if report.skipped_untagged_vmids:
+        tag_label = report.required_tag or "auto-upgrade"
+        extra_lines.append(
+            f"Skipped untagged VMs (missing '{tag_label}' tag): {report.skipped_untagged_vmids}"
+        )
+
+    subject = render_notification_subject(
+        scope="vm",
+        dry_run=report.dry_run,
+        status=report.status.value,
+        updates_pending=updates_pending,
+        action_required=action_required,
+        node_count=len(vm_summaries) or len(planned_order),
+        halted_on_node=halted_label,
+    )
+    body = render_fallback_body(
+        scope="vm",
+        dry_run=report.dry_run,
+        status=report.status.value,
+        total_duration_seconds=total_duration,
+        nodes=vm_summaries,
+        halted_on_node=halted_label,
+        diagnostics=report.diagnostics,
+        extra_lines=extra_lines or None,
+    )
+    return CompactUpgradeSummary(
+        timestamp=report.timestamp,
+        scope="vm",
+        dry_run=report.dry_run,
+        status=report.status.value,
+        updates_pending=updates_pending,
+        action_required=action_required,
+        total_duration_seconds=total_duration,
+        planned_order=planned_order,
+        nodes=vm_summaries,
+        halted_on_node=halted_label,
+        diagnostics=report.diagnostics,
+        notification_subject=subject,
+        fallback_body=body,
+    )
+
+
 def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     """Parse any ``cluster-upgrader --json`` report and return a ``CompactUpgradeSummary``."""
     try:
@@ -503,6 +621,8 @@ def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object from cluster-upgrader output.")
 
+    if "vm_reports" in payload:
+        return summarize_vm_cluster_upgrade(VmUpgradeClusterReport.model_validate(payload))
     if "container_reports" in payload:
         return summarize_lxc_cluster_upgrade(LxcUpgradeClusterReport.model_validate(payload))
     if "node_reports" in payload:

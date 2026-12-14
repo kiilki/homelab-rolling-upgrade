@@ -162,6 +162,12 @@ K3S_READY_TIMEOUT_SECONDS=300
 
 # Directory for persisted pre-upgrade guest power-state snapshots
 CLUSTER_UPGRADER_SNAPSHOT_DIR=/home/<your-user>/.local/state/cluster-upgrader/snapshots
+
+# Optional SSH settings for Linux VM guest OS upgrades (VM_SSH_KEY_PATH falls back to SSH_KEY_PATH)
+VM_SSH_USER=<your-vm-linux-user>
+VM_SSH_USE_SUDO=true
+VM_SSH_HOST_OVERRIDES={}
+VM_SSH_USER_OVERRIDES={}
 ```
 
 > **Why `PROXMOX_HOSTS` matters:** When `cluster-upgrader` reboots the Proxmox node currently serving API requests, it automatically fails over to another healthy host listed in `PROXMOX_HOSTS` so status polling and Ceph `noout` cleanup never lose connectivity. Separate hosts with **commas** (no spaces); repeating `PROXMOX_HOST` inside `PROXMOX_HOSTS` is safe (deduplicated automatically).
@@ -264,13 +270,45 @@ LXC safety behavior & flags:
 
 > **PBS no-subscription tip:** On Debian 13 / PBS 4 containers without an Enterprise subscription, ensure `/etc/apt/sources.list.d/pbs-enterprise.sources` contains `Enabled: no` (and `pbs-no-subscription` is enabled) so `apt-get update` does not fail with `401 Unauthorized`.
 
+### 5. Serial Linux VM Guest OS Upgrades (`upgrade-vms`)
+
+Upgrade opt-in running Debian/Ubuntu QEMU VMs strictly serially over SSH — with dynamic IP discovery (K3s `InternalIP` → Proxmox QEMU Guest Agent → optional `VM_SSH_HOST_OVERRIDES`), K3s drain/uncordon before reboot, and post-reboot NVIDIA GPU / Ollama verification:
+
+1. **Tag eligible VMs in Proxmox** with **`auto-upgrade`** (e.g., your K3s nodes and Ollama VM). Appliances (such as Home Assistant OS) and interactive desktops without `auto-upgrade` are skipped automatically.
+2. **Authorize your SSH key & passwordless `sudo`** on each opt-in VM (reusing `~/.ssh/cluster_upgrader_ed25519.pub` from the external Linux device):
+   ```bash
+   # On each opt-in Linux VM (replace <user> with VM_SSH_USER):
+   sudo tee /etc/sudoers.d/cluster-upgrader >/dev/null <<'EOF'
+   <user> ALL=(root) NOPASSWD: /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get *, /usr/bin/apt-get *, /usr/bin/systemctl reboot, /usr/sbin/reboot, /usr/bin/true
+   EOF
+   sudo chmod 440 /etc/sudoers.d/cluster-upgrader
+   ```
+   *(And install `qemu-guest-agent` on non-K3s Linux VMs like Ollama so Proxmox reports their LAN IP dynamically.)*
+3. **Preview with `--dry-run`, then execute live:**
+   ```bash
+   # Zero-mutation dry-run (checks sudo readiness, pending packages, and planned serial order)
+   $CLI upgrade-vms --dry-run --json -v --env-file "$ENV_FILE" | tee ~/vm-dryrun.json
+   $CLI summarize --input ~/vm-dryrun.json
+
+   # Upgrade a single VM first (e.g. a K3s worker), or all 'auto-upgrade' tagged VMs
+   $CLI upgrade-vms --vmids 111 --no-dry-run --json -v --env-file "$ENV_FILE"
+   $CLI upgrade-vms --no-dry-run --json -v --env-file "$ENV_FILE" | tee ~/vm-live.json
+   $CLI summarize --input ~/vm-live.json
+   ```
+
+VM safety behavior:
+- **Dynamic ordering:** K3s workers → K3s control-plane/etcd → standard Linux VMs → GPU passthrough VMs last (keeps Ollama online to summarize earlier failures).
+- **K3s drain/uncordon:** Drains before rebooting a K3s VM, waits for SSH `boot_id` change + `kubectl` `Ready=True`, and uncordons only after recovery.
+- **GPU & Ollama post-check:** Verifies `nvidia-smi`, `nvidia_uvm` kernel module, and `ollama.service` after upgrading GPU VMs, halting immediately if a kernel update broke the driver.
+- **Safety guards:** Re-verifies cluster quorum, Ceph `HEALTH_OK`, and active `vzdump` lock before every VM; never starts stopped VMs/templates (Invariant 5); blocks `base-files` major-release jumps (Invariant 9).
+
 ---
 
 ## Exit Codes
 
 | Exit Code | Meaning | JSON Output Model |
 | :--- | :--- | :--- |
-| `0` | Success (`discover`, `preflight` passed, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, `LxcUpgradeClusterReport`, or `CompactUpgradeSummary` |
+| `0` | Success (`discover`, `preflight` passed, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, `LxcUpgradeClusterReport`, `VmUpgradeClusterReport`, or `CompactUpgradeSummary` |
 | `1` | Blocked by a preflight safety gate or halted mid-upgrade (`status: "failed"`) | `PreflightReport` or upgrade report with `diagnostics` |
 | `2` | Configuration validation error, summary parse error, or fatal API connectivity/auth error | `CliErrorReport` |
 
@@ -384,6 +422,7 @@ systemctl --user status n8n.service
    - [n8n/workflows/weekly-dry-run-digest.json](n8n/workflows/weekly-dry-run-digest.json) — scheduled weekly PVE host dry-run check → Ollama summary → Email + Home Assistant push (silent when all nodes are `up_to_date`).
    - [n8n/workflows/live-rolling-upgrade.json](n8n/workflows/live-rolling-upgrade.json) — preflight gate → live serial PVE host upgrade (Sun 03:00) → wait 75s for Ollama (with retries) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure.
    - [n8n/workflows/lxc-rolling-upgrade.json](n8n/workflows/lxc-rolling-upgrade.json) — separate maintenance window (Tue 03:00) for serial LXC container OS upgrades (`upgrade-lxcs --no-dry-run`) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure (silent when all LXCs are `up_to_date`).
+   - [n8n/workflows/vm-rolling-upgrade.json](n8n/workflows/vm-rolling-upgrade.json) — separate maintenance window (Thu 03:00) for opt-in `auto-upgrade` Linux QEMU VM OS upgrades (`upgrade-vms --no-dry-run`) → wait 75s for Ollama VM boot (with retries) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure (silent when all VMs are `up_to_date`).
 3. Configure SMTP directly inside the **Send Email** node (**Credential to connect with → Create new credential**):
    - Use your regular email provider's SMTP (e.g., Gmail `smtp.gmail.com`, port `465`, SSL/TLS `On`, with a 16-character App Password).
    - Leave **Client Host Name** blank, and set `NOTIFY_EMAIL_FROM` in `n8n.env` to the same email address you authenticate with.

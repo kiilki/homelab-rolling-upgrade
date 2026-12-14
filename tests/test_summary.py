@@ -22,6 +22,8 @@ from cluster_upgrader.models import (
     StepStatus,
     UpgradeStatus,
     UpgradeStepRecord,
+    VmGuestUpgradeReport,
+    VmUpgradeClusterReport,
 )
 from cluster_upgrader.preflight import evaluate_preflight
 from cluster_upgrader.proxmox_client import ReadOnlyProxmoxClient
@@ -319,3 +321,66 @@ def test_summarize_lxc_cluster_succeeded_and_halted() -> None:
     assert halted_summary.halted_on_node == "lxc/107"
     assert "ACTION REQUIRED" in halted_summary.notification_subject
     assert "Halted on container: lxc/107" in halted_summary.fallback_body
+
+
+def test_summarize_vm_cluster_succeeded_and_halted() -> None:
+    t0 = datetime(2026, 12, 14, 3, 0, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(seconds=42)
+    gpu_vm = VmGuestUpgradeReport(
+        vmid=104,
+        name="Ollama",
+        node="pve-calc",
+        ssh_host="198.51.100.26",
+        dry_run=False,
+        status=UpgradeStatus.SUCCEEDED,
+        rebooted=True,
+        gpu_verified=True,
+        ollama_verified=True,
+        steps=[
+            UpgradeStepRecord(
+                step="inspect_vm_upgrade",
+                status=StepStatus.OK,
+                started_at=t0,
+                finished_at=t0 + timedelta(seconds=5),
+                message="Inspected",
+                details={
+                    "os_id": "ubuntu",
+                    "os_version_id": "26.04",
+                    "running_kernel": "6.14.0-10-generic",
+                    "latest_installed_kernel": "6.14.0-10-generic",
+                    "upgradable_packages": ["linux-image-6.14.0-11-generic", "nvidia-dkms-595-open", "libzstd1"],
+                    "reboot_required": True,
+                },
+            ),
+            UpgradeStepRecord(
+                step="verify_gpu_and_services",
+                status=StepStatus.OK,
+                started_at=t0 + timedelta(seconds=38),
+                finished_at=t1,
+                message="Verified",
+            ),
+        ],
+    )
+    vm_report = VmUpgradeClusterReport(
+        dry_run=False,
+        status=UpgradeStatus.SUCCEEDED,
+        required_tag="auto-upgrade",
+        planned_vmids=[104],
+        vm_reports=[gpu_vm],
+        skipped_stopped_vmids=[302],
+        skipped_untagged_vmids=[100, 109],
+    )
+
+    summary = summarize_any_json(vm_report.model_dump_json())
+    assert summary.scope == "vm"
+    assert summary.status == "succeeded"
+    assert summary.action_required is False
+    assert summary.updates_pending is True
+    assert summary.planned_order == ["vm/104"]
+    assert "GPU OK" in (summary.nodes[0].pve_version_change or "")
+    assert "Ollama OK" in (summary.nodes[0].pve_version_change or "")
+    assert "nvidia-dkms-595-open" in summary.nodes[0].key_packages
+    assert "libzstd1" not in summary.nodes[0].key_packages
+    assert "VM Rolling Upgrade SUCCEEDED" in summary.notification_subject
+    assert "VMs:" in summary.fallback_body
+    assert "Skipped untagged VMs" in summary.fallback_body

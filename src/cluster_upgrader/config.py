@@ -162,3 +162,64 @@ class UpgraderSettings(BaseSettings):
         settings = cls(_env_file=env_file) if env_file is not None else cls()  # type: ignore[call-arg]
         settings.snapshot_dir = settings.snapshot_dir.expanduser()
         return settings
+
+
+class VmSshSettings(BaseSettings):
+    """OpenSSH transport settings for non-interactive Linux VM guest OS upgrades."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="VM_SSH_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    user: str = Field(default="root", min_length=1, description="Default SSH username on Linux VMs")
+    port: int = Field(default=22, ge=1, le=65535, description="SSH port on Linux VMs")
+    key_path: Path | None = Field(
+        default=None,
+        description="Optional SSH private key path for Linux VMs (falls back to SSH_KEY_PATH)",
+    )
+    use_sudo: bool = Field(
+        default=True,
+        description="Use non-interactive 'sudo -n' for privileged commands when user != 'root'",
+    )
+    connect_timeout: int = Field(
+        default=10,
+        ge=1,
+        le=120,
+        description="SSH TCP connect timeout in seconds",
+    )
+    command_timeout: int = Field(
+        default=900,
+        ge=30,
+        le=7200,
+        description="Maximum duration for a remote apt-get command in seconds",
+    )
+    strict_host_key_checking: str = Field(
+        default="accept-new",
+        description="OpenSSH StrictHostKeyChecking option (yes, accept-new)",
+    )
+    host_overrides: dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional mapping of VM name or VMID string to SSH host/IP override",
+    )
+    user_overrides: dict[str, str] = Field(
+        default_factory=dict,
+        description="Optional mapping of VM name or VMID string to SSH username override",
+    )
+
+    @classmethod
+    def from_env_file(
+        cls,
+        env_file: Path | None = None,
+        *,
+        fallback_key_path: Path | None = None,
+    ) -> VmSshSettings:
+        """Load VM SSH settings, optionally falling back to host SSH key path."""
+        settings = cls(_env_file=env_file) if env_file is not None else cls()  # type: ignore[call-arg]
+        if settings.key_path is not None:
+            settings.key_path = settings.key_path.expanduser()
+        elif fallback_key_path is not None:
+            settings.key_path = fallback_key_path.expanduser()
+        return settings

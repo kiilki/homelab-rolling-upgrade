@@ -14,6 +14,7 @@ from cluster_upgrader.config import (
     ProxmoxSettings,
     SshSettings,
     UpgraderSettings,
+    VmSshSettings,
 )
 from cluster_upgrader.k3s_client import K3sClient
 from cluster_upgrader.lxc_upgrader import LxcUpgradeOrchestrator
@@ -25,6 +26,7 @@ from cluster_upgrader.models import (
     NodeUpgradeReport,
     PreflightReport,
     UpgradeStatus,
+    VmUpgradeClusterReport,
 )
 from cluster_upgrader.orchestrator import RollingUpgradeOrchestrator
 from cluster_upgrader.preflight import evaluate_preflight
@@ -32,6 +34,7 @@ from cluster_upgrader.proxmox_client import ProxmoxClientError, ReadOnlyProxmoxC
 from cluster_upgrader.proxmox_mutator import ProxmoxMutator
 from cluster_upgrader.ssh_executor import SshHostExecutor
 from cluster_upgrader.summary import summarize_any_json
+from cluster_upgrader.vm_upgrader import VmUpgradeOrchestrator
 
 app = typer.Typer(
     name="cluster-upgrader",
@@ -85,6 +88,25 @@ def build_lxc_orchestrator(
     return LxcUpgradeOrchestrator(
         read_client=read_client,
         ssh_executor=ssh_executor,
+        progress_callback=progress_callback,
+    )
+
+
+def build_vm_orchestrator(
+    *,
+    env_file: Path | None = None,
+    verbose: bool = False,
+) -> VmUpgradeOrchestrator:
+    """Assemble the Phase 5 serial Linux VM upgrade orchestrator from environment settings."""
+    read_client = build_proxmox_client(env_file=env_file)
+    host_ssh = SshSettings.from_env_file(env_file=env_file)
+    vm_ssh = VmSshSettings.from_env_file(env_file=env_file, fallback_key_path=host_ssh.key_path)
+    k3s_client = K3sClient(settings=K3sSettings.from_env_file(env_file=env_file))
+    progress_callback = (lambda msg: typer.echo(msg, err=True)) if verbose else None
+    return VmUpgradeOrchestrator(
+        read_client=read_client,
+        vm_ssh_settings=vm_ssh,
+        k3s_client=k3s_client,
         progress_callback=progress_callback,
     )
 
@@ -204,6 +226,42 @@ def _render_cluster_upgrade_text(report: ClusterUpgradeReport) -> str:
     return "\n".join(lines)
 
 
+def _render_vm_upgrade_text(report: VmUpgradeClusterReport) -> str:
+    mode = "DRY-RUN" if report.dry_run else "EXECUTE"
+    lines = [
+        f"Linux VM Rolling Upgrade [{mode}]: {report.status.value.upper()} "
+        f"(planned={report.planned_vmids})"
+    ]
+    for item in report.vm_reports:
+        flags: list[str] = []
+        if item.rebooted:
+            flags.append("rebooted=True")
+        if item.k3s_node_name:
+            flags.append(f"k3s={item.k3s_node_name}")
+        if item.gpu_verified is not None:
+            flags.append(f"gpu={item.gpu_verified}")
+        if item.ollama_verified is not None:
+            flags.append(f"ollama={item.ollama_verified}")
+        suffix = f" ({', '.join(flags)})" if flags else ""
+        lines.append(
+            f"  - vm/{item.vmid} ({item.name}@{item.node}): {item.status.value.upper()}{suffix}"
+        )
+    if report.skipped_stopped_vmids:
+        lines.append(f"Skipped pre-stopped/template VMs: {report.skipped_stopped_vmids}")
+    if report.skipped_untagged_vmids:
+        lines.append(
+            f"Skipped untagged VMs (missing '{report.required_tag}'): "
+            f"{report.skipped_untagged_vmids}"
+        )
+    if report.halted_on_vmid is not None:
+        lines.append(f"HALTED ON VM: {report.halted_on_vmid}")
+    if report.diagnostics is not None:
+        lines.append(f"  Reason: {report.diagnostics.error_message}")
+        for tip in report.diagnostics.operator_guidance:
+            lines.append(f"  * {tip}")
+    return "\n".join(lines)
+
+
 def _render_lxc_upgrade_text(report: LxcUpgradeClusterReport) -> str:
     mode = "DRY-RUN" if report.dry_run else "EXECUTE"
     lines = [
@@ -219,6 +277,42 @@ def _render_lxc_upgrade_text(report: LxcUpgradeClusterReport) -> str:
         lines.append(f"Skipped pre-stopped/template LXCs: {report.skipped_stopped_vmids}")
     if report.halted_on_vmid is not None:
         lines.append(f"HALTED ON LXC: {report.halted_on_vmid}")
+    if report.diagnostics is not None:
+        lines.append(f"  Reason: {report.diagnostics.error_message}")
+        for tip in report.diagnostics.operator_guidance:
+            lines.append(f"  * {tip}")
+    return "\n".join(lines)
+
+
+def _render_vm_upgrade_text(report: VmUpgradeClusterReport) -> str:
+    mode = "DRY-RUN" if report.dry_run else "EXECUTE"
+    lines = [
+        f"Linux VM Rolling Upgrade [{mode}]: {report.status.value.upper()} "
+        f"(planned={report.planned_vmids})"
+    ]
+    for item in report.vm_reports:
+        flags: list[str] = []
+        if item.rebooted:
+            flags.append("rebooted=True")
+        if item.k3s_node_name:
+            flags.append(f"k3s={item.k3s_node_name}")
+        if item.gpu_verified is not None:
+            flags.append(f"gpu={item.gpu_verified}")
+        if item.ollama_verified is not None:
+            flags.append(f"ollama={item.ollama_verified}")
+        suffix = f" ({', '.join(flags)})" if flags else ""
+        lines.append(
+            f"  - vm/{item.vmid} ({item.name}@{item.node}): {item.status.value.upper()}{suffix}"
+        )
+    if report.skipped_stopped_vmids:
+        lines.append(f"Skipped pre-stopped/template VMs: {report.skipped_stopped_vmids}")
+    if report.skipped_untagged_vmids:
+        lines.append(
+            f"Skipped untagged VMs (missing '{report.required_tag}'): "
+            f"{report.skipped_untagged_vmids}"
+        )
+    if report.halted_on_vmid is not None:
+        lines.append(f"HALTED ON VM: {report.halted_on_vmid}")
     if report.diagnostics is not None:
         lines.append(f"  Reason: {report.diagnostics.error_message}")
         for tip in report.diagnostics.operator_guidance:
@@ -556,6 +650,96 @@ def upgrade_lxcs_command(
         typer.echo(report.model_dump_json(indent=2))
     else:
         typer.echo(_render_lxc_upgrade_text(report))
+
+    if report.status == UpgradeStatus.FAILED:
+        raise typer.Exit(code=1)
+
+
+@app.command("upgrade-vms")
+def upgrade_vms_command(
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run/--no-dry-run",
+            help="Plan and validate without mutating Linux VMs (defaults to --dry-run).",
+        ),
+    ] = True,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured Pydantic JSON for n8n/Ollama."),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "-v",
+            "--verbose",
+            help="Stream live timestamped step progress to stderr (keeps --json stdout clean).",
+        ),
+    ] = False,
+    vmids: Annotated[
+        str | None,
+        typer.Option(
+            "--vmids",
+            help="Optional comma-separated QEMU VMIDs to upgrade in order (bypasses --tag filter).",
+        ),
+    ] = None,
+    skip_vmids: Annotated[
+        str | None,
+        typer.Option(
+            "--skip-vmids",
+            help="Optional comma-separated QEMU VMIDs to skip.",
+        ),
+    ] = None,
+    tag: Annotated[
+        str,
+        typer.Option(
+            "--tag",
+            help="Opt-in Proxmox tag required for automatic VM discovery (default: auto-upgrade).",
+        ),
+    ] = "auto-upgrade",
+    reboot_if_required: Annotated[
+        bool,
+        typer.Option(
+            "--reboot-if-required/--no-reboot-if-required",
+            help="Reboot a VM only when /var/run/reboot-required or a new kernel is detected.",
+        ),
+    ] = True,
+    force_reboot: Annotated[
+        bool,
+        typer.Option(
+            "--force-reboot",
+            help="Reboot each upgraded VM even if no reboot-required flag or new kernel is detected.",
+        ),
+    ] = False,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Optional path to a .env file."),
+    ] = None,
+) -> None:
+    """Serially upgrade opt-in running Linux QEMU VMs with K3s drain and GPU checks."""
+    try:
+        parsed_vmids = _parse_csv_ints(vmids)
+        parsed_skip_vmids = _parse_csv_ints(skip_vmids)
+        orchestrator = build_vm_orchestrator(env_file=env_file, verbose=verbose)
+        report = orchestrator.upgrade_vms(
+            dry_run=dry_run,
+            vmids=parsed_vmids,
+            skip_vmids=parsed_skip_vmids,
+            required_tag=tag.strip() or None,
+            reboot_if_required=reboot_if_required,
+            force_reboot=force_reboot,
+        )
+    except (ValidationError, ValueError) as exc:
+        _emit_error("ConfigurationError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+    except ProxmoxClientError as exc:
+        _emit_error("ProxmoxClientError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo(_render_vm_upgrade_text(report))
 
     if report.status == UpgradeStatus.FAILED:
         raise typer.Exit(code=1)

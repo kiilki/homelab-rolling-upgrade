@@ -20,11 +20,13 @@ from cluster_upgrader.models import (
     PreflightReport,
     PreUpgradePowerSnapshot,
     UpgradeStatus,
+    VmUpgradeClusterReport,
 )
 from cluster_upgrader.orchestrator import RollingUpgradeOrchestrator
 from cluster_upgrader.proxmox_client import ProxmoxClientError, ReadOnlyProxmoxClient
 from cluster_upgrader.proxmox_mutator import ProxmoxMutator
 from cluster_upgrader.ssh_executor import SshHostExecutor
+from cluster_upgrader.vm_upgrader import VmUpgradeOrchestrator
 from tests.conftest import (
     FakeK3sRunner,
     FakeSshRunner,
@@ -376,3 +378,61 @@ def test_cli_upgrade_lxcs_dry_run_live_verbose_and_failure(
     assert res_bad.exit_code == 2
     err = CliErrorReport.model_validate_json(res_bad.stdout)
     assert err.error_type == "ConfigurationError"
+
+
+def test_cli_upgrade_vms_dry_run_live_verbose_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import typer
+
+    from cluster_upgrader.config import VmSshSettings
+    from tests.test_vm_upgrader import FakeVmSpec, FakeVmSshRunner, _build_vm_cluster_api
+
+    def _make_vm_orch(*, fail_upgrade: bool = False, verbose: bool = False) -> VmUpgradeOrchestrator:
+        api = _build_vm_cluster_api()
+        ssh_runner = FakeVmSshRunner(
+            {
+                "198.51.100.26": FakeVmSpec(
+                    upgradable_packages=["openssl"],
+                    fail_upgrade=fail_upgrade,
+                    has_nvidia_smi=True,
+                    ollama_enabled=True,
+                ),
+            }
+        )
+        return VmUpgradeOrchestrator(
+            read_client=ReadOnlyProxmoxClient(api=api),
+            vm_ssh_settings=VmSshSettings(user="ops", use_sudo=True),
+            runner=ssh_runner,
+            sleep_fn=lambda _: None,
+            progress_callback=(lambda msg: typer.echo(msg, err=True)) if verbose else None,
+        )
+
+    monkeypatch.setattr(
+        cli,
+        "build_vm_orchestrator",
+        lambda **kwargs: _make_vm_orch(verbose=bool(kwargs.get("verbose"))),
+    )
+    res_dry = runner.invoke(cli.app, ["upgrade-vms", "--vmids", "104", "--json"])
+    assert res_dry.exit_code == 0, res_dry.output
+    dry_report = VmUpgradeClusterReport.model_validate_json(res_dry.stdout)
+    assert dry_report.dry_run is True
+    assert dry_report.status == UpgradeStatus.DRY_RUN
+    assert dry_report.planned_vmids == [104]
+
+    res_live = runner.invoke(cli.app, ["upgrade-vms", "--vmids", "104", "--no-dry-run", "--json", "-v"])
+    assert res_live.exit_code == 0, res_live.output
+    live_report = VmUpgradeClusterReport.model_validate_json(res_live.stdout)
+    assert live_report.status == UpgradeStatus.SUCCEEDED
+    assert "[vm/104 Ollama@198.51.100.26]" in res_live.stderr
+
+    monkeypatch.setattr(
+        cli,
+        "build_vm_orchestrator",
+        lambda **kwargs: _make_vm_orch(fail_upgrade=True),
+    )
+    res_fail = runner.invoke(cli.app, ["upgrade-vms", "--vmids", "104", "--no-dry-run", "--json"])
+    assert res_fail.exit_code == 1
+    fail_report = VmUpgradeClusterReport.model_validate_json(res_fail.stdout)
+    assert fail_report.status == UpgradeStatus.FAILED
+    assert fail_report.halted_on_vmid == 104

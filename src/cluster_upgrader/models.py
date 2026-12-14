@@ -591,7 +591,7 @@ class CompactUpgradeSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    scope: Literal["node", "cluster", "preflight", "error", "lxc"]
+    scope: Literal["node", "cluster", "preflight", "error", "lxc", "vm"]
     dry_run: bool
     status: str
     updates_pending: bool = False
@@ -655,5 +655,68 @@ class LxcUpgradeClusterReport(BaseModel):
     planned_vmids: list[int] = Field(default_factory=list)
     container_reports: list[LxcContainerUpgradeReport] = Field(default_factory=list)
     skipped_stopped_vmids: list[int] = Field(default_factory=list)
+    halted_on_vmid: int | None = None
+    diagnostics: FailureDiagnostics | None = None
+
+
+class VmUpgradePlan(BaseModel):
+    """Pre-upgrade OS & package inspection for a single running Linux QEMU VM."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    vmid: int = Field(..., ge=1)
+    name: str
+    node: str
+    ssh_host: str
+    ssh_user: str
+    os_id: str | None = None
+    os_version_id: str | None = None
+    os_codename: str | None = None
+    package_manager: Literal["apt", "unsupported"]
+    base_files_installed: str | None = None
+    base_files_candidate: str | None = None
+    upgradable_packages: list[str] = Field(default_factory=list)
+    running_kernel: str | None = None
+    latest_installed_kernel: str | None = None
+    reboot_required: bool = False
+    has_gpu_passthrough: bool = False
+    k3s_node_name: str | None = None
+    major_jump_detected: bool = False
+    major_jump_reason: str | None = None
+
+
+class VmGuestUpgradeReport(BaseModel):
+    """Structured report for a single Linux VM guest OS upgrade run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    vmid: int = Field(..., ge=1)
+    name: str
+    node: str
+    ssh_host: str | None = None
+    dry_run: bool
+    status: UpgradeStatus
+    steps: list[UpgradeStepRecord] = Field(default_factory=list)
+    rebooted: bool = False
+    k3s_node_name: str | None = None
+    gpu_verified: bool | None = None
+    ollama_verified: bool | None = None
+    diagnostics: FailureDiagnostics | None = None
+
+
+class VmUpgradeClusterReport(BaseModel):
+    """Top-level JSON report emitted by ``cluster-upgrader upgrade-vms --json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    dry_run: bool
+    status: UpgradeStatus
+    required_tag: str | None = "auto-upgrade"
+    planned_vmids: list[int] = Field(default_factory=list)
+    vm_reports: list[VmGuestUpgradeReport] = Field(default_factory=list)
+    skipped_stopped_vmids: list[int] = Field(default_factory=list)
+    skipped_untagged_vmids: list[int] = Field(default_factory=list)
     halted_on_vmid: int | None = None
     diagnostics: FailureDiagnostics | None = None

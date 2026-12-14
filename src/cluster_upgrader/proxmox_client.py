@@ -29,6 +29,21 @@ from cluster_upgrader.models import (
 
 _HOSTPCI_KEY_RE = re.compile(r"^hostpci\d+$")
 _USB_KEY_RE = re.compile(r"^usb\d+$")
+_IGNORED_GUEST_IFACE_PREFIXES = (
+    "lo",
+    "docker",
+    "br-",
+    "cni",
+    "flannel",
+    "veth",
+    "virbr",
+    "cali",
+    "kube",
+    "tailscale",
+    "wg",
+    "tun",
+    "tap",
+)
 
 
 class ProxmoxClientError(RuntimeError):
@@ -510,6 +525,43 @@ class ReadOnlyProxmoxClient:
                 if text:
                     lines.append(text)
         return lines
+
+    def get_guest_agent_ipv4(self, node: str, vmid: int) -> str | None:
+        """Discover a QEMU VM's primary LAN IPv4 via GET /nodes/{node}/qemu/{vmid}/agent/network-get-interfaces.
+
+        Returns ``None`` cleanly when the QEMU guest agent is not installed/running
+        or no non-loopback LAN IPv4 address is reported.
+        """
+        try:
+            payload = self._get(
+                self._api.nodes(node).qemu(vmid).agent("network-get-interfaces")
+            )
+        except ProxmoxClientError:
+            return None
+
+        interfaces: Any = payload.get("result") if isinstance(payload, dict) else payload
+        if not isinstance(interfaces, list):
+            return None
+
+        for iface in interfaces:
+            if not isinstance(iface, dict):
+                continue
+            name = str(iface.get("name", "")).strip().lower()
+            if not name or name == "lo" or name.startswith(_IGNORED_GUEST_IFACE_PREFIXES):
+                continue
+            raw_ips = iface.get("ip-addresses")
+            if not isinstance(raw_ips, list):
+                continue
+            for entry in raw_ips:
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("ip-address-type", "")).lower() != "ipv4":
+                    continue
+                addr = str(entry.get("ip-address", "")).strip()
+                if not addr or addr.startswith("127.") or addr.startswith("169.254."):
+                    continue
+                return addr
+        return None
 
     def get_active_backups(self) -> list[BackupTaskInfo]:
         """Detect currently running vzdump backup tasks via GET /cluster/tasks."""
