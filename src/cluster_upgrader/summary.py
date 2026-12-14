@@ -13,9 +13,12 @@ from cluster_upgrader.models import (
     CompactUpgradeSummary,
     FailureDiagnostics,
     GateStatus,
+    LxcContainerUpgradeReport,
+    LxcUpgradeClusterReport,
     NodeUpgradeReport,
     PreflightReport,
     UpgradeStatus,
+    UpgradeStepRecord,
 )
 
 _KEY_PACKAGE_PREFIXES = (
@@ -32,16 +35,35 @@ _KEY_PACKAGE_PREFIXES = (
     "linux-image-",
 )
 
+_LXC_KEY_PACKAGE_PREFIXES = (
+    "base-files",
+    "proxmox-backup-server",
+    "proxmox-backup-",
+    "tailscale",
+    "prometheus",
+    "openssl",
+    "libc6",
+    "systemd",
+    "adguard",
+    "busybox",
+    "musl",
+    "openssh",
+)
+
 
 def _filter_key_packages(packages: list[str]) -> list[str]:
     return [pkg for pkg in packages if pkg.startswith(_KEY_PACKAGE_PREFIXES)]
 
 
-def _compute_steps_duration(report: NodeUpgradeReport) -> float:
-    if not report.steps:
+def _filter_lxc_key_packages(packages: list[str]) -> list[str]:
+    return [pkg for pkg in packages if pkg.startswith(_LXC_KEY_PACKAGE_PREFIXES)]
+
+
+def _compute_steps_duration(steps: list[UpgradeStepRecord]) -> float:
+    if not steps:
         return 0.0
-    start = min(step.started_at for step in report.steps)
-    end = max(step.finished_at for step in report.steps)
+    start = min(step.started_at for step in steps)
+    end = max(step.finished_at for step in steps)
     return round(max((end - start).total_seconds(), 0.0), 1)
 
 
@@ -87,7 +109,7 @@ def summarize_node_report(report: NodeUpgradeReport) -> CompactNodeSummary:
     return CompactNodeSummary(
         node=report.node,
         status=report.status.value,
-        duration_seconds=_compute_steps_duration(report),
+        duration_seconds=_compute_steps_duration(report.steps),
         pve_version_change=pve_change,
         kernel_change=_extract_kernel_change(details, packages),
         upgradable_package_count=len(packages),
@@ -96,6 +118,44 @@ def summarize_node_report(report: NodeUpgradeReport) -> CompactNodeSummary:
         migrated_guests=migrated,
         restarted_vmids=list(report.restarted_vmids),
         skipped_stopped_vmids=list(report.skipped_stopped_vmids),
+        failed_step=report.diagnostics.failed_step if report.diagnostics else None,
+        error_message=report.diagnostics.error_message if report.diagnostics else None,
+    )
+
+
+def summarize_lxc_container_report(report: LxcContainerUpgradeReport) -> CompactNodeSummary:
+    """Compact a single ``LxcContainerUpgradeReport`` into a token-efficient summary."""
+    inspect_step = next((s for s in report.steps if s.step == "inspect_lxc_upgrade"), None)
+    details = inspect_step.details if inspect_step is not None else {}
+
+    packages = [str(p) for p in details.get("upgradable_packages") or []]
+    pbs_inst = details.get("pbs_installed")
+    pbs_cand = details.get("pbs_candidate")
+    os_id = details.get("os_id")
+    os_ver = details.get("os_version_id")
+    pkg_mgr = details.get("package_manager")
+
+    version_label: str | None = None
+    if pbs_inst and pbs_cand:
+        version_label = (
+            f"PBS {pbs_inst} -> {pbs_cand}"
+            if pbs_inst != pbs_cand
+            else f"PBS {pbs_inst} (unchanged)"
+        )
+    elif os_id and os_ver:
+        version_label = f"{os_id} {os_ver}" + (f" ({pkg_mgr})" if pkg_mgr else "")
+    elif os_id:
+        version_label = str(os_id)
+
+    return CompactNodeSummary(
+        node=f"lxc/{report.vmid} ({report.name}@{report.node})",
+        status=report.status.value,
+        duration_seconds=_compute_steps_duration(report.steps),
+        pve_version_change=version_label,
+        upgradable_package_count=len(packages),
+        key_packages=_filter_lxc_key_packages(packages),
+        reboot_required=bool(details.get("reboot_required", False) or report.restarted),
+        restarted_vmids=[report.vmid] if report.restarted else [],
         failed_step=report.diagnostics.failed_step if report.diagnostics else None,
         error_message=report.diagnostics.error_message if report.diagnostics else None,
     )
@@ -112,18 +172,27 @@ def render_notification_subject(
     halted_on_node: str | None,
 ) -> str:
     """Build a concise, deterministic subject/title for Email and Home Assistant."""
-    mode = "Dry-Run" if dry_run else "Rolling Upgrade"
+    is_lxc = scope == "lxc"
+    if is_lxc:
+        mode = "LXC Dry-Run" if dry_run else "LXC Rolling Upgrade"
+        unit = "LXC(s)"
+        all_plural = "LXCs"
+    else:
+        mode = "Dry-Run" if dry_run else "Rolling Upgrade"
+        unit = "node(s)"
+        all_plural = "nodes"
+
     if action_required:
         if halted_on_node:
             return f"[cluster-upgrader] ACTION REQUIRED: {mode} HALTED on {halted_on_node}"
         return f"[cluster-upgrader] ACTION REQUIRED: {scope} {status.upper()}"
     if dry_run:
         if updates_pending:
-            return f"[cluster-upgrader] {mode}: Updates pending ({node_count} node(s))"
-        return f"[cluster-upgrader] {mode}: All nodes up to date"
+            return f"[cluster-upgrader] {mode}: Updates pending ({node_count} {unit})"
+        return f"[cluster-upgrader] {mode}: All {all_plural} up to date"
     if status == UpgradeStatus.UP_TO_DATE.value:
-        return f"[cluster-upgrader] {mode}: All {node_count} node(s) already up to date"
-    return f"[cluster-upgrader] {mode} {status.upper()} ({node_count} node(s))"
+        return f"[cluster-upgrader] {mode}: All {node_count} {unit} already up to date"
+    return f"[cluster-upgrader] {mode} {status.upper()} ({node_count} {unit})"
 
 
 def render_fallback_body(
@@ -139,27 +208,31 @@ def render_fallback_body(
 ) -> str:
     """Render a clean deterministic notification body used when Ollama is unreachable."""
     mode = "DRY-RUN" if dry_run else "LIVE EXECUTE"
+    is_lxc = scope == "lxc"
     lines = [
         f"Outcome: {status.upper()} ({scope}, {mode})",
         f"Duration: {total_duration_seconds:.1f}s",
     ]
     if halted_on_node:
-        lines.append(f"Halted on node: {halted_on_node}")
+        target_label = "container" if is_lxc else "node"
+        lines.append(f"Halted on {target_label}: {halted_on_node}")
 
     if nodes:
         lines.append("")
-        lines.append("Nodes:")
+        lines.append("Containers:" if is_lxc else "Nodes:")
         for item in nodes:
             parts = [f"{item.node}: {item.status.upper()}"]
             if item.pve_version_change:
-                parts.append(f"PVE {item.pve_version_change}")
+                parts.append(
+                    item.pve_version_change if is_lxc else f"PVE {item.pve_version_change}"
+                )
             if item.upgradable_package_count:
                 parts.append(f"{item.upgradable_package_count} pkg(s)")
             if item.reboot_required:
-                parts.append("reboot")
+                parts.append("restart" if is_lxc else "reboot")
             if item.migrated_guests:
                 parts.append(f"migrated={', '.join(item.migrated_guests)}")
-            if item.restarted_vmids:
+            if item.restarted_vmids and not is_lxc:
                 parts.append(f"restarted={item.restarted_vmids}")
             lines.append("  - " + " | ".join(parts))
             if item.key_packages:
@@ -366,6 +439,59 @@ def summarize_cli_error(report: CliErrorReport) -> CompactUpgradeSummary:
     )
 
 
+def summarize_lxc_cluster_upgrade(report: LxcUpgradeClusterReport) -> CompactUpgradeSummary:
+    """Build a ``CompactUpgradeSummary`` from an ``LxcUpgradeClusterReport``."""
+    container_summaries = [summarize_lxc_container_report(cr) for cr in report.container_reports]
+    total_duration = round(sum(c.duration_seconds for c in container_summaries), 1)
+    updates_pending = any(
+        c.upgradable_package_count > 0 or c.reboot_required for c in container_summaries
+    )
+    action_required = report.status == UpgradeStatus.FAILED
+    halted_label = f"lxc/{report.halted_on_vmid}" if report.halted_on_vmid is not None else None
+    planned_order = [f"lxc/{vid}" for vid in report.planned_vmids]
+
+    extra_lines: list[str] | None = None
+    if report.skipped_stopped_vmids:
+        extra_lines = [
+            f"Skipped pre-stopped/template LXCs (Invariant 5): {report.skipped_stopped_vmids}"
+        ]
+
+    subject = render_notification_subject(
+        scope="lxc",
+        dry_run=report.dry_run,
+        status=report.status.value,
+        updates_pending=updates_pending,
+        action_required=action_required,
+        node_count=len(container_summaries) or len(planned_order),
+        halted_on_node=halted_label,
+    )
+    body = render_fallback_body(
+        scope="lxc",
+        dry_run=report.dry_run,
+        status=report.status.value,
+        total_duration_seconds=total_duration,
+        nodes=container_summaries,
+        halted_on_node=halted_label,
+        diagnostics=report.diagnostics,
+        extra_lines=extra_lines,
+    )
+    return CompactUpgradeSummary(
+        timestamp=report.timestamp,
+        scope="lxc",
+        dry_run=report.dry_run,
+        status=report.status.value,
+        updates_pending=updates_pending,
+        action_required=action_required,
+        total_duration_seconds=total_duration,
+        planned_order=planned_order,
+        nodes=container_summaries,
+        halted_on_node=halted_label,
+        diagnostics=report.diagnostics,
+        notification_subject=subject,
+        fallback_body=body,
+    )
+
+
 def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     """Parse any ``cluster-upgrader --json`` report and return a ``CompactUpgradeSummary``."""
     try:
@@ -376,6 +502,8 @@ def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object from cluster-upgrader output.")
 
+    if "container_reports" in payload:
+        return summarize_lxc_cluster_upgrade(LxcUpgradeClusterReport.model_validate(payload))
     if "node_reports" in payload:
         return summarize_cluster_upgrade(ClusterUpgradeReport.model_validate(payload))
     if "node" in payload and "steps" in payload:

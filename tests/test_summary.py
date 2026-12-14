@@ -15,6 +15,8 @@ from cluster_upgrader.models import (
     CompactUpgradeSummary,
     FailureDiagnostics,
     GuestType,
+    LxcContainerUpgradeReport,
+    LxcUpgradeClusterReport,
     MigratedGuestRecord,
     NodeUpgradeReport,
     StepStatus,
@@ -227,3 +229,92 @@ def test_cli_summarize_from_file_and_stdin(tmp_path: Path) -> None:
     assert res_bad.exit_code == 2
     err = CliErrorReport.model_validate_json(res_bad.stdout)
     assert err.error_type == "SummaryError"
+
+
+def test_summarize_lxc_cluster_succeeded_and_halted() -> None:
+    t0 = datetime(2026, 12, 14, 3, 0, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(seconds=18)
+    ok_ct = LxcContainerUpgradeReport(
+        vmid=103,
+        name="pbs-server",
+        node="pve-storage",
+        dry_run=False,
+        status=UpgradeStatus.SUCCEEDED,
+        restarted=True,
+        steps=[
+            UpgradeStepRecord(
+                step="inspect_lxc_upgrade",
+                status=StepStatus.OK,
+                started_at=t0,
+                finished_at=t0 + timedelta(seconds=3),
+                message="Inspected",
+                details={
+                    "os_id": "debian",
+                    "os_version_id": "13",
+                    "package_manager": "apt",
+                    "pbs_installed": "3.3.2",
+                    "pbs_candidate": "3.3.3",
+                    "upgradable_packages": ["proxmox-backup-server", "libzstd1", "openssl"],
+                    "reboot_required": True,
+                },
+            ),
+            UpgradeStepRecord(
+                step="lxc_restart_and_verify",
+                status=StepStatus.OK,
+                started_at=t0 + timedelta(seconds=10),
+                finished_at=t1,
+                message="Restarted",
+            ),
+        ],
+    )
+    lxc_report = LxcUpgradeClusterReport(
+        dry_run=False,
+        status=UpgradeStatus.SUCCEEDED,
+        planned_vmids=[103],
+        container_reports=[ok_ct],
+        skipped_stopped_vmids=[121],
+    )
+
+    summary = summarize_any_json(lxc_report.model_dump_json())
+    assert summary.scope == "lxc"
+    assert summary.status == "succeeded"
+    assert summary.action_required is False
+    assert summary.updates_pending is True
+    assert summary.planned_order == ["lxc/103"]
+    assert summary.nodes[0].node == "lxc/103 (pbs-server@pve-storage)"
+    assert summary.nodes[0].pve_version_change == "PBS 3.3.2 -> 3.3.3"
+    assert "proxmox-backup-server" in summary.nodes[0].key_packages
+    assert "libzstd1" not in summary.nodes[0].key_packages
+    assert "LXC Rolling Upgrade SUCCEEDED" in summary.notification_subject
+    assert "Containers:" in summary.fallback_body
+    assert "Skipped pre-stopped/template LXCs" in summary.fallback_body
+
+    # Halted failure report
+    diag = FailureDiagnostics(
+        failed_step="lxc_package_upgrade",
+        error_type="SshExecutorError",
+        error_message="dpkg exited 100",
+        operator_guidance=["Inspect with pct enter 107 on pve4."],
+    )
+    failed_ct = LxcContainerUpgradeReport(
+        vmid=107,
+        name="adguard-1",
+        node="pve4",
+        dry_run=False,
+        status=UpgradeStatus.FAILED,
+        diagnostics=diag,
+    )
+    halted_report = LxcUpgradeClusterReport(
+        dry_run=False,
+        status=UpgradeStatus.FAILED,
+        planned_vmids=[103, 107, 105],
+        container_reports=[ok_ct, failed_ct],
+        halted_on_vmid=107,
+        diagnostics=diag,
+    )
+    halted_summary = summarize_any_json(halted_report.model_dump_json())
+    assert halted_summary.scope == "lxc"
+    assert halted_summary.action_required is True
+    assert halted_summary.halted_on_node == "lxc/107"
+    assert "ACTION REQUIRED" in halted_summary.notification_subject
+    assert "Halted on container: lxc/107" in halted_summary.fallback_body

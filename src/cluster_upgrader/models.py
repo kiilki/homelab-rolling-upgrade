@@ -591,7 +591,7 @@ class CompactUpgradeSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    scope: Literal["node", "cluster", "preflight", "error"]
+    scope: Literal["node", "cluster", "preflight", "error", "lxc"]
     dry_run: bool
     status: str
     updates_pending: bool = False
@@ -603,3 +603,57 @@ class CompactUpgradeSummary(BaseModel):
     diagnostics: FailureDiagnostics | None = None
     notification_subject: str
     fallback_body: str
+
+
+class LxcUpgradePlan(BaseModel):
+    """Pre-upgrade OS & package inspection for a single running LXC container."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    vmid: int = Field(..., ge=1)
+    name: str
+    node: str
+    ssh_host: str
+    os_id: str | None = None
+    os_version_id: str | None = None
+    os_codename: str | None = None
+    package_manager: Literal["apt", "apk", "unsupported"]
+    base_files_installed: str | None = None
+    base_files_candidate: str | None = None
+    pbs_installed: str | None = None
+    pbs_candidate: str | None = None
+    upgradable_packages: list[str] = Field(default_factory=list)
+    reboot_required: bool = False
+    major_jump_detected: bool = False
+    major_jump_reason: str | None = None
+
+
+class LxcContainerUpgradeReport(BaseModel):
+    """Structured report for a single LXC container upgrade run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    vmid: int = Field(..., ge=1)
+    name: str
+    node: str
+    dry_run: bool
+    status: UpgradeStatus
+    steps: list[UpgradeStepRecord] = Field(default_factory=list)
+    restarted: bool = False
+    diagnostics: FailureDiagnostics | None = None
+
+
+class LxcUpgradeClusterReport(BaseModel):
+    """Top-level JSON report emitted by ``cluster-upgrader upgrade-lxcs --json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    dry_run: bool
+    status: UpgradeStatus
+    planned_vmids: list[int] = Field(default_factory=list)
+    container_reports: list[LxcContainerUpgradeReport] = Field(default_factory=list)
+    skipped_stopped_vmids: list[int] = Field(default_factory=list)
+    halted_on_vmid: int | None = None
+    diagnostics: FailureDiagnostics | None = None

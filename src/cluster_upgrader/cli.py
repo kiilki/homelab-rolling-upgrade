@@ -16,10 +16,12 @@ from cluster_upgrader.config import (
     UpgraderSettings,
 )
 from cluster_upgrader.k3s_client import K3sClient
+from cluster_upgrader.lxc_upgrader import LxcUpgradeOrchestrator
 from cluster_upgrader.models import (
     CliErrorReport,
     ClusterDiscoveryReport,
     ClusterUpgradeReport,
+    LxcUpgradeClusterReport,
     NodeUpgradeReport,
     PreflightReport,
     UpgradeStatus,
@@ -71,11 +73,43 @@ def build_orchestrator(
     )
 
 
+def build_lxc_orchestrator(
+    *,
+    env_file: Path | None = None,
+    verbose: bool = False,
+) -> LxcUpgradeOrchestrator:
+    """Assemble the Phase 4 serial LXC upgrade orchestrator from environment settings."""
+    read_client = build_proxmox_client(env_file=env_file)
+    ssh_executor = SshHostExecutor(settings=SshSettings.from_env_file(env_file=env_file))
+    progress_callback = (lambda msg: typer.echo(msg, err=True)) if verbose else None
+    return LxcUpgradeOrchestrator(
+        read_client=read_client,
+        ssh_executor=ssh_executor,
+        progress_callback=progress_callback,
+    )
+
+
 def _parse_csv_list(raw: str | None) -> list[str] | None:
     if not raw:
         return None
     items = [part.strip() for part in raw.split(",") if part.strip()]
     return items or None
+
+
+def _parse_csv_ints(raw: str | None) -> list[int] | None:
+    parts = _parse_csv_list(raw)
+    if parts is None:
+        return None
+    result: list[int] = []
+    for part in parts:
+        try:
+            value = int(part)
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer VMID '{part}' in '{raw}'.") from exc
+        if value < 1:
+            raise ValueError(f"VMID must be >= 1, got {value}.")
+        result.append(value)
+    return result
 
 
 def _emit_error(error_type: str, message: str, *, json_output: bool) -> None:
@@ -163,6 +197,28 @@ def _render_cluster_upgrade_text(report: ClusterUpgradeReport) -> str:
         )
     if report.halted_on_node:
         lines.append(f"HALTED ON NODE: {report.halted_on_node}")
+    if report.diagnostics is not None:
+        lines.append(f"  Reason: {report.diagnostics.error_message}")
+        for tip in report.diagnostics.operator_guidance:
+            lines.append(f"  * {tip}")
+    return "\n".join(lines)
+
+
+def _render_lxc_upgrade_text(report: LxcUpgradeClusterReport) -> str:
+    mode = "DRY-RUN" if report.dry_run else "EXECUTE"
+    lines = [
+        f"LXC Rolling Upgrade [{mode}]: {report.status.value.upper()} "
+        f"(planned={report.planned_vmids})"
+    ]
+    for item in report.container_reports:
+        restarted_note = ", restarted=True" if item.restarted else ""
+        lines.append(
+            f"  - lxc/{item.vmid} ({item.name}@{item.node}): {item.status.value.upper()}{restarted_note}"
+        )
+    if report.skipped_stopped_vmids:
+        lines.append(f"Skipped pre-stopped/template LXCs: {report.skipped_stopped_vmids}")
+    if report.halted_on_vmid is not None:
+        lines.append(f"HALTED ON LXC: {report.halted_on_vmid}")
     if report.diagnostics is not None:
         lines.append(f"  Reason: {report.diagnostics.error_message}")
         for tip in report.diagnostics.operator_guidance:
@@ -418,6 +474,88 @@ def upgrade_cluster_command(
         typer.echo(report.model_dump_json(indent=2))
     else:
         typer.echo(_render_cluster_upgrade_text(report))
+
+    if report.status == UpgradeStatus.FAILED:
+        raise typer.Exit(code=1)
+
+
+@app.command("upgrade-lxcs")
+def upgrade_lxcs_command(
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run/--no-dry-run",
+            help="Plan and validate without mutating LXC containers (defaults to --dry-run).",
+        ),
+    ] = True,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured Pydantic JSON for n8n/Ollama."),
+    ] = False,
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "-v",
+            "--verbose",
+            help="Stream live timestamped step progress to stderr (keeps --json stdout clean).",
+        ),
+    ] = False,
+    vmids: Annotated[
+        str | None,
+        typer.Option(
+            "--vmids",
+            help="Optional comma-separated LXC VMIDs to upgrade in order (e.g. 101,107).",
+        ),
+    ] = None,
+    skip_vmids: Annotated[
+        str | None,
+        typer.Option(
+            "--skip-vmids",
+            help="Optional comma-separated LXC VMIDs to skip.",
+        ),
+    ] = None,
+    restart_if_required: Annotated[
+        bool,
+        typer.Option(
+            "--restart-if-required/--no-restart-if-required",
+            help="Restart an LXC container only when /var/run/reboot-required is present.",
+        ),
+    ] = True,
+    force_restart: Annotated[
+        bool,
+        typer.Option(
+            "--force-restart",
+            help="Restart each upgraded LXC container even without /var/run/reboot-required.",
+        ),
+    ] = False,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Optional path to a .env file."),
+    ] = None,
+) -> None:
+    """Serially upgrade running LXC containers via pct exec, halting on any error."""
+    try:
+        parsed_vmids = _parse_csv_ints(vmids)
+        parsed_skip_vmids = _parse_csv_ints(skip_vmids)
+        orchestrator = build_lxc_orchestrator(env_file=env_file, verbose=verbose)
+        report = orchestrator.upgrade_lxcs(
+            dry_run=dry_run,
+            vmids=parsed_vmids,
+            skip_vmids=parsed_skip_vmids,
+            restart_if_required=restart_if_required,
+            force_restart=force_restart,
+        )
+    except (ValidationError, ValueError) as exc:
+        _emit_error("ConfigurationError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+    except ProxmoxClientError as exc:
+        _emit_error("ProxmoxClientError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        typer.echo(_render_lxc_upgrade_text(report))
 
     if report.status == UpgradeStatus.FAILED:
         raise typer.Exit(code=1)

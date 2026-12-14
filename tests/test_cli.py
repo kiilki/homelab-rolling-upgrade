@@ -10,10 +10,12 @@ from typer.testing import CliRunner
 
 from cluster_upgrader import cli
 from cluster_upgrader.k3s_client import K3sClient
+from cluster_upgrader.lxc_upgrader import LxcUpgradeOrchestrator
 from cluster_upgrader.models import (
     CliErrorReport,
     ClusterDiscoveryReport,
     ClusterUpgradeReport,
+    LxcUpgradeClusterReport,
     NodeUpgradeReport,
     PreflightReport,
     PreUpgradePowerSnapshot,
@@ -310,3 +312,67 @@ def test_cli_upgrade_node_verbose_streams_to_stderr_and_keeps_json_stdout_clean(
     # stderr receives live progress lines
     assert "[pve-calc] Starting node upgrade (EXECUTE)..." in result.stderr
     assert "Running non-interactive apt-get dist-upgrade" in result.stderr
+
+
+def test_cli_upgrade_lxcs_dry_run_live_verbose_and_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import typer
+
+    from tests.test_lxc_upgrader import FakeLxcSpec, FakePctSshRunner
+
+    def _make_lxc_orch(*, fail_upgrade: bool = False, verbose: bool = False) -> LxcUpgradeOrchestrator:
+        api = build_writable_mock_proxmox_api()
+        ssh_runner = FakePctSshRunner(
+            {
+                201: FakeLxcSpec(
+                    upgradable_packages=["openssl"],
+                    fail_upgrade=fail_upgrade,
+                )
+            }
+        )
+        return LxcUpgradeOrchestrator(
+            read_client=ReadOnlyProxmoxClient(api=api),
+            ssh_executor=SshHostExecutor(runner=ssh_runner, sleep_fn=lambda _: None),
+            sleep_fn=lambda _: None,
+            progress_callback=(lambda msg: typer.echo(msg, err=True)) if verbose else None,
+        )
+
+    # Defaults to --dry-run
+    monkeypatch.setattr(
+        cli,
+        "build_lxc_orchestrator",
+        lambda **kwargs: _make_lxc_orch(verbose=bool(kwargs.get("verbose"))),
+    )
+    res_dry = runner.invoke(cli.app, ["upgrade-lxcs", "--json"])
+    assert res_dry.exit_code == 0, res_dry.output
+    dry_report = LxcUpgradeClusterReport.model_validate_json(res_dry.stdout)
+    assert dry_report.dry_run is True
+    assert dry_report.status == UpgradeStatus.DRY_RUN
+    assert dry_report.planned_vmids == [201]
+
+    # Live execute with -v keeps stdout pure JSON and streams progress to stderr
+    res_live = runner.invoke(cli.app, ["upgrade-lxcs", "--no-dry-run", "--json", "-v"])
+    assert res_live.exit_code == 0, res_live.output
+    live_report = LxcUpgradeClusterReport.model_validate_json(res_live.stdout)
+    assert live_report.dry_run is False
+    assert live_report.status == UpgradeStatus.SUCCEEDED
+    assert "[lxc/201 dns-lxc@pve02]" in res_live.stderr
+
+    # Failure exits 1 with structured diagnostics
+    monkeypatch.setattr(
+        cli,
+        "build_lxc_orchestrator",
+        lambda **kwargs: _make_lxc_orch(fail_upgrade=True),
+    )
+    res_fail = runner.invoke(cli.app, ["upgrade-lxcs", "--no-dry-run", "--json"])
+    assert res_fail.exit_code == 1
+    fail_report = LxcUpgradeClusterReport.model_validate_json(res_fail.stdout)
+    assert fail_report.status == UpgradeStatus.FAILED
+    assert fail_report.halted_on_vmid == 201
+
+    # Invalid --vmids exits 2 with CliErrorReport
+    res_bad = runner.invoke(cli.app, ["upgrade-lxcs", "--vmids", "abc", "--json"])
+    assert res_bad.exit_code == 2
+    err = CliErrorReport.model_validate_json(res_bad.stdout)
+    assert err.error_type == "ConfigurationError"

@@ -13,6 +13,7 @@ N8N_DIR = REPO_ROOT / "n8n"
 WORKFLOW_FILES = [
     N8N_DIR / "workflows" / "weekly-dry-run-digest.json",
     N8N_DIR / "workflows" / "live-rolling-upgrade.json",
+    N8N_DIR / "workflows" / "lxc-rolling-upgrade.json",
 ]
 
 _PRIVATE_IP_RE = re.compile(
@@ -85,6 +86,22 @@ def test_live_workflow_includes_ha_persistent_notification_and_pve_calc_last() -
     )
     assert "--no-dry-run" in live_cmd
     assert "pve-calc" in live_cmd
+
+
+def test_lxc_workflow_runs_upgrade_lxcs_and_includes_ha_persistent_notification() -> None:
+    lxc_path = N8N_DIR / "workflows" / "lxc-rolling-upgrade.json"
+    raw = lxc_path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+
+    assert "persistent_notification/create" in raw
+    exec_nodes = [n for n in data["nodes"] if n["type"] == "n8n-nodes-base.executeCommand"]
+    lxc_cmd = next(
+        n["parameters"]["command"]
+        for n in exec_nodes
+        if "upgrade-lxcs" in n["parameters"]["command"]
+    )
+    assert "--no-dry-run" in lxc_cmd
+    assert "summarize" in lxc_cmd
 
 
 def test_n8n_directory_contains_no_hardcoded_lan_ips_or_tokens() -> None:

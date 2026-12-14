@@ -238,6 +238,30 @@ Useful flags:
 - `--no-rebalance-back` — leave live-migrated guests on their healthy peer node instead of migrating them back to their home node after recovery.
 - `--force-reboot` — reboot even if no new kernel or `/var/run/reboot-required` flag is detected.
 
+### 4. Serial LXC Container OS Upgrades (`upgrade-lxcs`)
+
+Upgrade running LXC containers (Debian/Ubuntu `apt-get` and Alpine `apk`) strictly one container at a time via `pct exec` over your existing Proxmox host SSH connection (no extra SSH keys needed inside containers):
+
+```bash
+# Preview pending updates across all running LXCs (zero mutations)
+$CLI upgrade-lxcs --dry-run --json -v --env-file "$ENV_FILE"
+
+# Upgrade all running LXCs serially (halting immediately on any error)
+$CLI upgrade-lxcs --no-dry-run --json -v --env-file "$ENV_FILE" | tee ~/lxc-upgrade.json
+
+# Compact summary of the LXC run
+$CLI summarize --input ~/lxc-upgrade.json
+```
+
+LXC safety behavior & flags:
+- **Serial ordering by `(node, vmid)`** naturally separates redundant LXC pairs hosted on different Proxmox nodes (e.g., primary and secondary DNS/VPN).
+- **Cluster safety gates** (quorum, Ceph `HEALTH_OK`, and active `vzdump` lock) are re-verified before every container.
+- **Pre-stopped containers & templates** are never started or modified (Invariant 5).
+- **Opt-out tag:** Tag any LXC with `no-auto-upgrade` in Proxmox to skip it cleanly.
+- **Restart policy:** Restarts an LXC (`pct reboot`) **only** when `/var/run/reboot-required` is present inside it (override with `--no-restart-if-required` or `--force-restart`), then verifies `running` status and `pct exec` responsiveness.
+- **Major-release guard:** Blocks `base-files` and `proxmox-backup-server` major version jumps automatically.
+- **Targeting:** Use `--vmids 101,107` to target specific LXCs or `--skip-vmids 103` to exclude specific LXCs.
+
 ---
 
 ## Exit Codes
@@ -258,7 +282,7 @@ You can run `cluster-upgrader` manually anytime **and/or** automate it through *
 - An optional `n8n/docker-compose.yml` is also included if you later move n8n to a dedicated Docker host.
 - **Resilience design:**
   - `pve-calc` (Ollama) is placed last in `CLUSTER_UPGRADER_ORDER` so Ollama stays online during the first nodes.
-  - Every Ollama HTTP node has `continueOnFail: true`, a 120s timeout (for cold VRAM loads), and bounded generation options (`num_ctx: 2048`, `num_predict: 300`) — if Ollama is unreachable, n8n falls back to the deterministic `fallback_body` from `cluster-upgrader summarize`.
+  - Every Ollama HTTP node has `continueOnFail: true`, a 120s timeout (for cold VRAM loads), and bounded generation options (`num_ctx: 2048`, `num_predict: 500`) — if Ollama is unreachable, n8n falls back to the deterministic `fallback_body` from `cluster-upgrader summarize`.
   - **Email (SMTP)** and **Home Assistant** run in parallel with `continueOnFail: true` on Home Assistant — even if `pve1` (Home Assistant) and `pve-calc` (Ollama) are both down during a failure, your Email alert is still delivered.
 
 ### 1. Install Native n8n on External Linux (Zorin OS / Ubuntu / Debian)
@@ -352,14 +376,15 @@ systemctl --user status n8n.service
 ### 4. Import Workflows & Configure SMTP in n8n UI
 
 1. Open `http://127.0.0.1:5678` in your browser (or access it cleanly from another workstation via an SSH tunnel without exposing n8n on the LAN: `ssh -L 5678:127.0.0.1:5678 <user>@<external-linux-ip>`, which also avoids Apple Magic Mouse horizontal-scroll canvas drift on Zorin OS).
-2. Import both workflows from this repo (**Workflows → Import from File**):
-   - [n8n/workflows/weekly-dry-run-digest.json](n8n/workflows/weekly-dry-run-digest.json) — scheduled weekly dry-run check → Ollama summary → Email + Home Assistant push (silent when all nodes are `up_to_date`).
-   - [n8n/workflows/live-rolling-upgrade.json](n8n/workflows/live-rolling-upgrade.json) — preflight gate → live serial upgrade → wait 75s for Ollama (with retries) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure.
+2. Import the workflows from this repo (**Workflows → Import from File**):
+   - [n8n/workflows/weekly-dry-run-digest.json](n8n/workflows/weekly-dry-run-digest.json) — scheduled weekly PVE host dry-run check → Ollama summary → Email + Home Assistant push (silent when all nodes are `up_to_date`).
+   - [n8n/workflows/live-rolling-upgrade.json](n8n/workflows/live-rolling-upgrade.json) — preflight gate → live serial PVE host upgrade (Sun 03:00) → wait 75s for Ollama (with retries) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure.
+   - [n8n/workflows/lxc-rolling-upgrade.json](n8n/workflows/lxc-rolling-upgrade.json) — separate maintenance window (Tue 03:00) for serial LXC container OS upgrades (`upgrade-lxcs --no-dry-run`) → Ollama summary/triage → Email + Home Assistant push + pinned Home Assistant dashboard alert on failure (silent when all LXCs are `up_to_date`).
 3. Configure SMTP directly inside the **Send Email** node (**Credential to connect with → Create new credential**):
    - Use your regular email provider's SMTP (e.g., Gmail `smtp.gmail.com`, port `465`, SSL/TLS `On`, with a 16-character App Password).
    - Leave **Client Host Name** blank, and set `NOTIFY_EMAIL_FROM` in `n8n.env` to the same email address you authenticate with.
-   - Select that same saved SMTP credential in the second workflow's **Send Email Report** node.
-4. **Test safely first:** Run **Weekly Dry-Run Digest** manually via **Execute Workflow** to verify `cluster-upgrader`, Ollama, Email, and Home Assistant end-to-end before activating any live schedule. *(Both workflows import as inactive by default.)*
+   - Select that same saved SMTP credential in the other workflows' **Send Email Report** nodes.
+4. **Test safely first:** Run **Weekly Dry-Run Digest** manually via **Execute Workflow** to verify `cluster-upgrader`, Ollama, Email, and Home Assistant end-to-end before activating any live schedule. *(All workflows import as inactive by default.)*
 
 ### 5. Ollama GPU Stability Checklist (For Passthrough GPU VMs)
 
