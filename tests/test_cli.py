@@ -24,6 +24,7 @@ from cluster_upgrader.models import (
     PreUpgradePowerSnapshot,
     UpgradeStatus,
     VmUpgradeClusterReport,
+    WeeklySupervisorReport,
 )
 from cluster_upgrader.orchestrator import RollingUpgradeOrchestrator
 from cluster_upgrader.proxmox_client import ProxmoxClientError, ReadOnlyProxmoxClient
@@ -539,3 +540,28 @@ def test_cli_audit_k8s_json_and_prompt_only(monkeypatch: pytest.MonkeyPatch) -> 
     assert res_prompt.exit_code == 0, res_prompt.output
     assert "metallb-system/controller" in res_prompt.stdout
     assert "Please help me plan and execute these updates safely:" in res_prompt.stdout
+
+
+def test_cli_weekly_digest_json_and_prompt_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from cluster_upgrader.supervisor import WeeklySupervisor
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+
+    monkeypatch.setattr(
+        cli,
+        "build_weekly_supervisor",
+        lambda **kwargs: WeeklySupervisor(runs_dir=runs_dir),
+    )
+
+    res_json = runner.invoke(cli.app, ["weekly-digest", "--days", "7", "--skip-live", "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    report = WeeklySupervisorReport.model_validate_json(res_json.stdout)
+    assert report.overall_severity == "warn"  # empty runs_dir flags missing weekly runs
+
+    res_prompt = runner.invoke(cli.app, ["weekly-digest", "--days", "7", "--skip-live", "--prompt-only"])
+    assert res_prompt.exit_code == 0, res_prompt.output
+    assert "Missing weekly workflow runs" in res_prompt.stdout

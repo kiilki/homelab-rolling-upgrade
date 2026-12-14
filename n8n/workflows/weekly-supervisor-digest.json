@@ -1,0 +1,367 @@
+{
+  "name": "Homelab Rolling Upgrade - Weekly Supervisor Digest (Sun 18:00)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "77777777-7777-4777-8777-777777777701",
+      "name": "Weekly Supervisor (Sun 18:00)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        100,
+        120
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                0
+              ],
+              "triggerAtHour": 18,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "77777777-7777-4777-8777-777777777702",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        100,
+        280
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "77777777-7777-4777-8777-777777777703",
+      "name": "Run Weekly Supervisor Digest & Summarize",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        340,
+        200
+      ],
+      "parameters": {
+        "command": "bash -c 'set -o pipefail; CLI=\"${CLUSTER_UPGRADER_BIN:-$HOME/homelab-rolling-upgrade/.venv/bin/cluster-upgrader}\"; ENV_FILE=\"${CLUSTER_UPGRADER_ENV_FILE:-$HOME/.config/cluster-upgrader/proxmox.env}\"; RUNS_DIR=\"${CLUSTER_UPGRADER_RUNS_DIR:-$HOME/.local/state/cluster-upgrader/runs}\"; mkdir -p \"$RUNS_DIR\"; OUT=\"$RUNS_DIR/supervisor-$(date -u +%Y%m%dT%H%M%SZ).json\"; set +e; \"$CLI\" weekly-digest --days 7 --runs-dir \"$RUNS_DIR\" --json --env-file \"$ENV_FILE\" > \"$OUT\"; set -e; \"$CLI\" summarize --input \"$OUT\" --json'"
+      }
+    },
+    {
+      "id": "77777777-7777-4777-8777-777777777704",
+      "name": "Parse Supervisor Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        580,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const raw = $input.first().json.stdout || '';\nconst summary = JSON.parse(raw);\nconst { fallback_body, ai_upgrade_prompt, ...compactForOllama } = summary;\nreturn [{\n  json: {\n    summary,\n    summary_json: JSON.stringify(compactForOllama, null, 2),\n    warn_or_critical: Boolean(summary.updates_pending || summary.action_required),\n    critical: Boolean(summary.action_required),\n    notification_subject: summary.notification_subject,\n    fallback_body,\n    ai_upgrade_prompt: ai_upgrade_prompt || ''\n  }\n}];"
+      }
+    },
+    {
+      "id": "77777777-7777-4777-8777-777777777705",
+      "name": "Ollama Executive Review (Fallback Safe)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        340,
+        520
+      ],
+      "continueOnFail": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.OLLAMA_BASE_URL || 'http://ollama.example.lan:11434') + '/api/chat' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.OLLAMA_MODEL || 'llama3.1:latest', stream: false, options: { num_ctx: 2048, num_predict: 500, temperature: 0.2 }, messages: [{ role: 'system', content: 'You are a concise homelab SRE supervisor summarizing a read-only 7-day cluster-upgrader weekly digest JSON. Base every statement strictly on the provided JSON. Never invent hostnames, VMIDs, errors, or shell commands. Write under 160 words in three short sections: 1. Weekly Heartbeat, 2. Drift & Reliability Findings, 3. Strategic Priorities.' }, { role: 'user', content: 'Summarize this weekly supervisor digest JSON:\\n\\n' + $json.summary_json }] }) }}",
+        "options": {
+          "timeout": 120000
+        }
+      }
+    },
+    {
+      "id": "77777777-7777-4777-8777-777777777706",
+      "name": "Compose Weekly Briefing (Ollama + Scorecard + Prompt)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        580,
+        520
+      ],
+      "parameters": {
+        "jsCode": "const parsed = $('Parse Supervisor Summary').first().json;\nconst ollamaResp = $input.first().json || {};\nconst ollamaText = ollamaResp?.message?.content?.trim();\nconst usedOllama = Boolean(ollamaText);\n\nconst emailBody = usedOllama\n  ? `${ollamaText}\\n\\n--- Deterministic Weekly Scorecard & Details ---\\n\\n${parsed.fallback_body}`\n  : `[Ollama unavailable - deterministic fallback]\\n\\n${parsed.fallback_body}`;\n\nconst pushMessage = usedOllama\n  ? `${ollamaText}\\n\\n(Full scorecard sent by email.)`\n  : `${parsed.notification_subject} — check email for details.`;\n\nreturn [{\n  json: {\n    subject: parsed.notification_subject,\n    email_body: emailBody,\n    push_message: pushMessage,\n    warn_or_critical: parsed.warn_or_critical,\n    critical: parsed.critical,\n    used_ollama: usedOllama\n  }\n}];"
+      }
+    },
+    {
+      "id": "77777777-7777-4777-8777-777777777707",
+      "name": "Send Weekly Supervisor Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        820,
+        380
+      ],
+      "parameters": {
+        "fromEmail": "={{ $env.NOTIFY_EMAIL_FROM || 'upgrader@example.lan' }}",
+        "toEmail": "={{ $env.NOTIFY_EMAIL_TO || 'admin@example.lan' }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.email_body }}"
+      }
+    },
+    {
+      "id": "77777777-7777-4777-8777-777777777708",
+      "name": "Warnings or Critical?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        820,
+        540
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-sup-warn",
+              "leftValue": "={{ $json.warn_or_critical }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "77777777-7777-4777-8777-777777777709",
+      "name": "Home Assistant Mobile Push",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        540
+      ],
+      "continueOnFail": true,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.HA_BASE_URL || 'http://homeassistant.example.lan:8123') + '/api/services/notify/' + ($env.HA_NOTIFY_SERVICE || 'notify') }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + ($env.HA_LONG_LIVED_TOKEN || '') }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ title: $json.subject, message: $json.push_message }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      }
+    },
+    {
+      "id": "77777777-7777-4777-8777-777777777710",
+      "name": "Critical Alert (Pin on HA Dashboard)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        820,
+        700
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-sup-crit",
+              "leftValue": "={{ $json.critical }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "77777777-7777-4777-8777-777777777711",
+      "name": "Home Assistant Persistent Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1060,
+        700
+      ],
+      "continueOnFail": true,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.HA_BASE_URL || 'http://homeassistant.example.lan:8123') + '/api/services/persistent_notification/create' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + ($env.HA_LONG_LIVED_TOKEN || '') }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ notification_id: 'cluster_upgrader_supervisor_alert', title: $json.subject, message: $json.push_message }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Weekly Supervisor (Sun 18:00)": {
+      "main": [
+        [
+          {
+            "node": "Run Weekly Supervisor Digest & Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Run Weekly Supervisor Digest & Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Weekly Supervisor Digest & Summarize": {
+      "main": [
+        [
+          {
+            "node": "Parse Supervisor Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Supervisor Summary": {
+      "main": [
+        [
+          {
+            "node": "Ollama Executive Review (Fallback Safe)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ollama Executive Review (Fallback Safe)": {
+      "main": [
+        [
+          {
+            "node": "Compose Weekly Briefing (Ollama + Scorecard + Prompt)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose Weekly Briefing (Ollama + Scorecard + Prompt)": {
+      "main": [
+        [
+          {
+            "node": "Send Weekly Supervisor Email",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Warnings or Critical?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Critical Alert (Pin on HA Dashboard)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Warnings or Critical?": {
+      "main": [
+        [
+          {
+            "node": "Home Assistant Mobile Push",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Critical Alert (Pin on HA Dashboard)?": {
+      "main": [
+        [
+          {
+            "node": "Home Assistant Persistent Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    {
+      "name": "homelab"
+    },
+    {
+      "name": "cluster-upgrader"
+    },
+    {
+      "name": "supervisor"
+    }
+  ]
+}

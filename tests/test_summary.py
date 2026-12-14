@@ -20,15 +20,18 @@ from cluster_upgrader.models import (
     K3sVersionAudit,
     K8sAuditReport,
     K8sWorkloadImageAudit,
+    LayerRunScorecard,
     LxcContainerUpgradeReport,
     LxcUpgradeClusterReport,
     MigratedGuestRecord,
     NodeUpgradeReport,
     StepStatus,
+    SupervisorFinding,
     UpgradeStatus,
     UpgradeStepRecord,
     VmGuestUpgradeReport,
     VmUpgradeClusterReport,
+    WeeklySupervisorReport,
 )
 from cluster_upgrader.preflight import evaluate_preflight
 from cluster_upgrader.proxmox_client import ReadOnlyProxmoxClient
@@ -473,3 +476,30 @@ def test_summarize_k8s_audit_preserves_verbatim_ai_prompt() -> None:
     assert summary.ai_upgrade_prompt == "Guided prompt for MetalLB v0.15.3 -> v0.16.2"
     assert "K8s Update Advisor: 2 update(s) available" in summary.notification_subject
     assert "Copy-Paste AI Upgrade Prompt" in summary.fallback_body
+
+
+def test_summarize_weekly_supervisor_warn_and_critical() -> None:
+    sup_report = WeeklySupervisorReport(
+        window_days=7,
+        runs_dir="/tmp/runs",
+        archived_files_scanned=5,
+        overall_severity="warn",
+        scorecards=[LayerRunScorecard(layer="pve", runs_total=1, succeeded=1, last_status="succeeded")],
+        findings=[
+            SupervisorFinding(
+                severity="warn",
+                category="ha_placement",
+                title="Multiple K3s VMs co-located on 'pve02'",
+                details="2 K3s VMs on pve02.",
+            )
+        ],
+        major_upgrade_backlog=["Debian 12 OS debt on 4 LXCs"],
+        ai_upgrade_prompt="Review HA placement and Debian 12 LXCs.",
+    )
+    summary = summarize_any_json(sup_report.model_dump_json())
+    assert summary.scope == "weekly_supervisor"
+    assert summary.updates_pending is True
+    assert summary.action_required is False
+    assert summary.ai_upgrade_prompt == "Review HA placement and Debian 12 LXCs."
+    assert "Warnings & Review Items" in summary.notification_subject
+    assert "Copy-Paste AI Architectural Review Prompt" in summary.fallback_body

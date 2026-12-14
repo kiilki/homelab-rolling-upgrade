@@ -594,7 +594,17 @@ class CompactUpgradeSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    scope: Literal["node", "cluster", "preflight", "error", "lxc", "vm", "k3s", "k8s_audit"]
+    scope: Literal[
+        "node",
+        "cluster",
+        "preflight",
+        "error",
+        "lxc",
+        "vm",
+        "k3s",
+        "k8s_audit",
+        "weekly_supervisor",
+    ]
     dry_run: bool
     status: str
     updates_pending: bool = False
@@ -814,4 +824,56 @@ class K8sAuditReport(BaseModel):
     updates_available: bool = False
     update_count: int = Field(default=0, ge=0)
     unchecked_count: int = Field(default=0, ge=0)
+    ai_upgrade_prompt: str = ""
+
+
+class SupervisorFinding(BaseModel):
+    """Single architectural, operational, or lifecycle finding from the weekly supervisor."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    severity: Literal["ok", "info", "warn", "critical"]
+    category: Literal[
+        "schedule",
+        "reliability",
+        "drift",
+        "ha_placement",
+        "ceph",
+        "k3s",
+        "major_upgrade",
+        "hygiene",
+    ]
+    title: str
+    details: str
+    recommendation: str | None = None
+
+
+class LayerRunScorecard(BaseModel):
+    """7-day execution summary for one automation layer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    layer: str
+    runs_total: int = Field(default=0, ge=0)
+    succeeded: int = Field(default=0, ge=0)
+    up_to_date: int = Field(default=0, ge=0)
+    dry_run: int = Field(default=0, ge=0)
+    failed: int = Field(default=0, ge=0)
+    last_run_at: datetime | None = None
+    last_status: str | None = None
+
+
+class WeeklySupervisorReport(BaseModel):
+    """Top-level read-only JSON report emitted by ``cluster-upgrader weekly-digest --json``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    window_days: int = Field(default=7, ge=1)
+    runs_dir: str
+    archived_files_scanned: int = Field(default=0, ge=0)
+    overall_severity: Literal["ok", "info", "warn", "critical"]
+    scorecards: list[LayerRunScorecard] = Field(default_factory=list)
+    findings: list[SupervisorFinding] = Field(default_factory=list)
+    major_upgrade_backlog: list[str] = Field(default_factory=list)
     ai_upgrade_prompt: str = ""

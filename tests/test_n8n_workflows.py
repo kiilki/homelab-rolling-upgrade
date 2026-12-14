@@ -17,6 +17,7 @@ WORKFLOW_FILES = [
     N8N_DIR / "workflows" / "vm-rolling-upgrade.json",
     N8N_DIR / "workflows" / "k3s-rolling-upgrade.json",
     N8N_DIR / "workflows" / "k8s-update-advisor.json",
+    N8N_DIR / "workflows" / "weekly-supervisor-digest.json",
 ]
 
 _PRIVATE_IP_RE = re.compile(
@@ -154,6 +155,22 @@ def test_k8s_advisor_workflow_is_read_only_and_appends_verbatim_ai_prompt() -> N
     assert "--no-dry-run" not in audit_cmd
     assert "summarize" in audit_cmd
     assert "ai_upgrade_prompt" in raw
+
+
+def test_weekly_supervisor_workflow_is_read_only_and_pins_only_on_critical() -> None:
+    sup_path = N8N_DIR / "workflows" / "weekly-supervisor-digest.json"
+    raw = sup_path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+
+    assert "persistent_notification/create" in raw
+    exec_nodes = [n for n in data["nodes"] if n["type"] == "n8n-nodes-base.executeCommand"]
+    sup_cmd = next(
+        n["parameters"]["command"]
+        for n in exec_nodes
+        if "weekly-digest" in n["parameters"]["command"]
+    )
+    assert "--no-dry-run" not in sup_cmd
+    assert "summarize" in sup_cmd
 
 
 def test_n8n_directory_contains_no_hardcoded_lan_ips_or_tokens() -> None:

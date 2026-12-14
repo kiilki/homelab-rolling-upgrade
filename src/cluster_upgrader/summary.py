@@ -24,6 +24,7 @@ from cluster_upgrader.models import (
     UpgradeStepRecord,
     VmGuestUpgradeReport,
     VmUpgradeClusterReport,
+    WeeklySupervisorReport,
 )
 
 _KEY_PACKAGE_PREFIXES = (
@@ -799,6 +800,86 @@ def summarize_k8s_audit(report: K8sAuditReport) -> CompactUpgradeSummary:
     )
 
 
+def summarize_weekly_supervisor(report: WeeklySupervisorReport) -> CompactUpgradeSummary:
+    """Build a ``CompactUpgradeSummary`` from a ``WeeklySupervisorReport``."""
+    compact_items: list[CompactNodeSummary] = []
+    for sc in report.scorecards:
+        compact_items.append(
+            CompactNodeSummary(
+                node=f"layer/{sc.layer}",
+                status=sc.last_status or "missing",
+                pve_version_change=(
+                    f"{sc.runs_total} run(s): ok={sc.succeeded}, "
+                    f"up_to_date={sc.up_to_date}, dry_run={sc.dry_run}, failed={sc.failed}"
+                ),
+                upgradable_package_count=sc.failed,
+            )
+        )
+    for finding in report.findings:
+        if finding.severity in ("warn", "critical"):
+            compact_items.append(
+                CompactNodeSummary(
+                    node=f"finding/{finding.category}",
+                    status=finding.severity,
+                    pve_version_change=finding.title,
+                    error_message=finding.details,
+                )
+            )
+
+    body_lines = [
+        f"Weekly Supervisor Digest ({report.window_days}d window): {report.overall_severity.upper()}",
+        f"Archived reports scanned: {report.archived_files_scanned}",
+        "",
+        "Weekly Automation Scorecard:",
+    ]
+    for sc in report.scorecards:
+        body_lines.append(
+            f"  - {sc.layer}: {sc.runs_total} run(s) "
+            f"(succeeded={sc.succeeded}, up_to_date={sc.up_to_date}, "
+            f"dry_run={sc.dry_run}, failed={sc.failed})"
+        )
+
+    body_lines.append("")
+    body_lines.append("Findings:")
+    for finding in report.findings:
+        body_lines.append(
+            f"  - [{finding.severity.upper()}] ({finding.category}) {finding.title}: {finding.details}"
+        )
+        if finding.recommendation:
+            body_lines.append(f"      -> {finding.recommendation}")
+
+    if report.major_upgrade_backlog:
+        body_lines.append("")
+        body_lines.append("Major Upgrade & Lifecycle Backlog:")
+        for item in report.major_upgrade_backlog:
+            body_lines.append(f"  - {item}")
+
+    if report.ai_upgrade_prompt:
+        body_lines.append("")
+        body_lines.append("--- Copy-Paste AI Architectural Review Prompt ---")
+        body_lines.append(report.ai_upgrade_prompt)
+
+    if report.overall_severity == "critical":
+        subject = "[cluster-upgrader] ACTION REQUIRED: Weekly Supervisor CRITICAL"
+    elif report.overall_severity == "warn":
+        subject = "[cluster-upgrader] Weekly Supervisor Digest: Warnings & Review Items"
+    else:
+        subject = "[cluster-upgrader] Weekly Supervisor Digest: All Systems Healthy"
+
+    return CompactUpgradeSummary(
+        timestamp=report.timestamp,
+        scope="weekly_supervisor",
+        dry_run=True,
+        status=report.overall_severity,
+        updates_pending=report.overall_severity in ("warn", "critical"),
+        action_required=report.overall_severity == "critical",
+        nodes=compact_items,
+        notification_subject=subject,
+        fallback_body="\n".join(body_lines),
+        ai_upgrade_prompt=report.ai_upgrade_prompt or None,
+    )
+
+
 def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     """Parse any ``cluster-upgrader --json`` report and return a ``CompactUpgradeSummary``."""
     try:
@@ -809,6 +890,8 @@ def summarize_any_json(raw_json: str) -> CompactUpgradeSummary:
     if not isinstance(payload, dict):
         raise ValueError("Expected a JSON object from cluster-upgrader output.")
 
+    if "scorecards" in payload and "findings" in payload:
+        return summarize_weekly_supervisor(WeeklySupervisorReport.model_validate(payload))
     if "workloads" in payload and "ai_upgrade_prompt" in payload:
         return summarize_k8s_audit(K8sAuditReport.model_validate(payload))
     if "k3s_node_reports" in payload:

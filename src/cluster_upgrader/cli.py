@@ -31,6 +31,7 @@ from cluster_upgrader.models import (
     PreflightReport,
     UpgradeStatus,
     VmUpgradeClusterReport,
+    WeeklySupervisorReport,
 )
 from cluster_upgrader.orchestrator import RollingUpgradeOrchestrator
 from cluster_upgrader.preflight import evaluate_preflight
@@ -38,6 +39,7 @@ from cluster_upgrader.proxmox_client import ProxmoxClientError, ReadOnlyProxmoxC
 from cluster_upgrader.proxmox_mutator import ProxmoxMutator
 from cluster_upgrader.ssh_executor import SshHostExecutor
 from cluster_upgrader.summary import summarize_any_json
+from cluster_upgrader.supervisor import WeeklySupervisor
 from cluster_upgrader.vm_upgrader import VmUpgradeOrchestrator
 
 app = typer.Typer(
@@ -138,6 +140,27 @@ def build_k8s_auditor(*, env_file: Path | None = None) -> K8sClusterAuditor:
     """Assemble the Phase 7 read-only Kubernetes update auditor."""
     k3s_client = K3sClient(settings=K3sSettings.from_env_file(env_file=env_file))
     return K8sClusterAuditor(k3s_client=k3s_client)
+
+
+def build_weekly_supervisor(
+    *,
+    env_file: Path | None = None,
+    runs_dir: Path | None = None,
+    skip_live: bool = False,
+) -> WeeklySupervisor:
+    """Assemble the Phase 8 read-only weekly supervisor."""
+    resolved_runs_dir = (
+        runs_dir.expanduser()
+        if runs_dir is not None
+        else UpgraderSettings.from_env_file(env_file=env_file).runs_dir
+    )
+    read_client = None if skip_live else build_proxmox_client(env_file=env_file)
+    k3s_client = None if skip_live else K3sClient(settings=K3sSettings.from_env_file(env_file=env_file))
+    return WeeklySupervisor(
+        runs_dir=resolved_runs_dir,
+        read_client=read_client,
+        k3s_client=k3s_client,
+    )
 
 
 def _parse_csv_list(raw: str | None) -> list[str] | None:
@@ -370,6 +393,36 @@ def _render_k8s_audit_text(report: K8sAuditReport) -> str:
     if report.updates_available and report.ai_upgrade_prompt:
         lines.append("")
         lines.append("=== Copy-Paste AI Upgrade Prompt ===")
+        lines.append(report.ai_upgrade_prompt)
+    return "\n".join(lines)
+
+
+def _render_weekly_supervisor_text(report: WeeklySupervisorReport) -> str:
+    lines = [
+        f"Weekly Supervisor Digest ({report.window_days}d window): {report.overall_severity.upper()} "
+        f"(archived_runs={report.archived_files_scanned})",
+        "Scorecard:",
+    ]
+    for sc in report.scorecards:
+        lines.append(
+            f"  - {sc.layer}: {sc.runs_total} run(s) "
+            f"(succeeded={sc.succeeded}, up_to_date={sc.up_to_date}, "
+            f"dry_run={sc.dry_run}, failed={sc.failed})"
+        )
+    lines.append("Findings:")
+    for finding in report.findings:
+        lines.append(
+            f"  - [{finding.severity.upper()}] ({finding.category}) {finding.title}: {finding.details}"
+        )
+        if finding.recommendation:
+            lines.append(f"      -> {finding.recommendation}")
+    if report.major_upgrade_backlog:
+        lines.append("Major Upgrade & Lifecycle Backlog:")
+        for item in report.major_upgrade_backlog:
+            lines.append(f"  - {item}")
+    if report.ai_upgrade_prompt:
+        lines.append("")
+        lines.append("=== Copy-Paste AI Architectural Review Prompt ===")
         lines.append(report.ai_upgrade_prompt)
     return "\n".join(lines)
 
@@ -923,6 +976,65 @@ def audit_k8s_command(
         typer.echo(report.ai_upgrade_prompt)
     else:
         typer.echo(_render_k8s_audit_text(report))
+
+
+@app.command("weekly-digest")
+def weekly_digest_command(
+    days: Annotated[
+        int,
+        typer.Option("--days", min=1, max=90, help="Lookback window in days for archived runs (default: 7)."),
+    ] = 7,
+    runs_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--runs-dir",
+            help="Directory containing archived JSON run reports (defaults to CLUSTER_UPGRADER_RUNS_DIR).",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured WeeklySupervisorReport JSON for n8n/Ollama."),
+    ] = False,
+    prompt_only: Annotated[
+        bool,
+        typer.Option(
+            "--prompt-only",
+            help="Print only the ready-to-paste AI architectural review prompt (if any).",
+        ),
+    ] = False,
+    skip_live: Annotated[
+        bool,
+        typer.Option(
+            "--skip-live",
+            help="Analyze archived run history only without querying live Proxmox/K3s APIs.",
+        ),
+    ] = False,
+    env_file: Annotated[
+        Path | None,
+        typer.Option("--env-file", help="Optional path to a .env file."),
+    ] = None,
+) -> None:
+    """Read-only weekly supervisor reviewing 7-day run archives, drift, HA placement, and major upgrades."""
+    try:
+        supervisor = build_weekly_supervisor(
+            env_file=env_file,
+            runs_dir=runs_dir,
+            skip_live=skip_live,
+        )
+        report = supervisor.run_digest(window_days=days, skip_live=skip_live)
+    except (ValidationError, ValueError) as exc:
+        _emit_error("ConfigurationError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+    except ProxmoxClientError as exc:
+        _emit_error("ProxmoxClientError", str(exc), json_output=json_output)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    elif prompt_only:
+        typer.echo(report.ai_upgrade_prompt)
+    else:
+        typer.echo(_render_weekly_supervisor_text(report))
 
 
 @app.command("summarize")

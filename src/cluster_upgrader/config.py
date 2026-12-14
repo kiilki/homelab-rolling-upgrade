@@ -155,12 +155,17 @@ class UpgraderSettings(BaseSettings):
         default=Path("state/snapshots"),
         description="Directory for persisted pre-upgrade guest power-state snapshots",
     )
+    runs_dir: Path = Field(
+        default=Path("~/.local/state/cluster-upgrader/runs"),
+        description="Directory containing archived JSON run reports for weekly supervisor digests",
+    )
 
     @classmethod
     def from_env_file(cls, env_file: Path | None = None) -> UpgraderSettings:
         """Load upgrader settings, optionally overriding the ``.env`` path."""
         settings = cls(_env_file=env_file) if env_file is not None else cls()  # type: ignore[call-arg]
         settings.snapshot_dir = settings.snapshot_dir.expanduser()
+        settings.runs_dir = settings.runs_dir.expanduser()
         return settings
 
 
