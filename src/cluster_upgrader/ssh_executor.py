@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import time
@@ -33,6 +34,23 @@ class MajorReleaseJumpError(SshExecutorError):
     """Raised when a host upgrade would perform a forbidden major release jump (Invariant 9)."""
 
 
+def _build_clean_ssh_env() -> dict[str, str]:
+    """Return a subprocess environment with client ``LC_*`` variables normalized to ``C.UTF-8``.
+
+    Prevents OpenSSH ``SendEnv LANG LC_*`` from forwarding unsupported client locales
+    (which otherwise causes noisy ``perl: warning: Setting locale failed`` stderr output
+    on Proxmox VE hosts and LXC containers).
+    """
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("LC_") and key != "LANGUAGE"
+    }
+    env["LANG"] = "C.UTF-8"
+    env["LC_ALL"] = "C.UTF-8"
+    return env
+
+
 def default_ssh_runner(command: list[str], timeout: int) -> CommandResult:
     """Run an OpenSSH subprocess command without shell expansion."""
     try:
@@ -42,6 +60,7 @@ def default_ssh_runner(command: list[str], timeout: int) -> CommandResult:
             text=True,
             timeout=timeout,
             check=False,
+            env=_build_clean_ssh_env(),
         )
     except OSError as exc:
         raise SshExecutorError(f"Failed executing {command[0]!r}: {exc}") from exc

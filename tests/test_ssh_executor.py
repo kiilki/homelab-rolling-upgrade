@@ -12,6 +12,7 @@ from cluster_upgrader.ssh_executor import (
     NONINTERACTIVE_DIST_UPGRADE_CMD,
     SshExecutorError,
     SshHostExecutor,
+    _build_clean_ssh_env,
     detect_major_release_jump,
     extract_major_version,
     parse_apt_policy,
@@ -174,3 +175,20 @@ def test_wait_for_reboot_recovery_times_out_if_host_never_returns() -> None:
             timeout_seconds=15,
             poll_interval=5.0,
         )
+
+
+def test_build_clean_ssh_env_strips_client_locale_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LC_NUMERIC", "fi_FI.UTF-8")
+    monkeypatch.setenv("LC_MONETARY", "fi_FI.UTF-8")
+    monkeypatch.setenv("LANGUAGE", "fi:en")
+    monkeypatch.setenv("LANG", "fi_FI.UTF-8")
+
+    env = _build_clean_ssh_env()
+
+    assert "LC_NUMERIC" not in env
+    assert "LC_MONETARY" not in env
+    assert "LANGUAGE" not in env
+    assert env["LANG"] == "C.UTF-8"
+    assert env["LC_ALL"] == "C.UTF-8"

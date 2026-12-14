@@ -41,6 +41,7 @@ _LXC_KEY_PACKAGE_PREFIXES = (
     "proxmox-backup-",
     "tailscale",
     "prometheus",
+    "grafana",
     "openssl",
     "libc6",
     "systemd",

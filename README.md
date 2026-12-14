@@ -262,13 +262,15 @@ LXC safety behavior & flags:
 - **Major-release guard:** Blocks `base-files` and `proxmox-backup-server` major version jumps automatically.
 - **Targeting:** Use `--vmids 101,107` to target specific LXCs or `--skip-vmids 103` to exclude specific LXCs.
 
+> **PBS no-subscription tip:** On Debian 13 / PBS 4 containers without an Enterprise subscription, ensure `/etc/apt/sources.list.d/pbs-enterprise.sources` contains `Enabled: no` (and `pbs-no-subscription` is enabled) so `apt-get update` does not fail with `401 Unauthorized`.
+
 ---
 
 ## Exit Codes
 
 | Exit Code | Meaning | JSON Output Model |
 | :--- | :--- | :--- |
-| `0` | Success (`discover`, `preflight` passed, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, or `CompactUpgradeSummary` |
+| `0` | Success (`discover`, `preflight` passed, `summarize`, or upgrade `succeeded` / `dry_run` / `up_to_date` / `skipped`) | `ClusterDiscoveryReport`, `PreflightReport`, `NodeUpgradeReport`, `ClusterUpgradeReport`, `LxcUpgradeClusterReport`, or `CompactUpgradeSummary` |
 | `1` | Blocked by a preflight safety gate or halted mid-upgrade (`status: "failed"`) | `PreflightReport` or upgrade report with `diagnostics` |
 | `2` | Configuration validation error, summary parse error, or fatal API connectivity/auth error | `CliErrorReport` |
 
@@ -316,6 +318,8 @@ CLUSTER_UPGRADER_BIN=/home/<your-user>/homelab-rolling-upgrade/.venv/bin/cluster
 CLUSTER_UPGRADER_ENV_FILE=/home/<your-user>/.config/cluster-upgrader/proxmox.env
 CLUSTER_UPGRADER_RUNS_DIR=/home/<your-user>/.local/state/cluster-upgrader/runs
 CLUSTER_UPGRADER_ORDER=pve4,pve02,pve-storage,pve1,pve-calc
+# Optional: comma-separated LXC VMIDs to skip during the scheduled LXC workflow
+# CLUSTER_UPGRADER_LXC_SKIP_VMIDS=103
 
 # Local Ollama API (GPU host — use exact tag from `ollama list`)
 OLLAMA_BASE_URL=http://<ollama-vm-ip>:11434

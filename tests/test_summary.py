@@ -254,7 +254,7 @@ def test_summarize_lxc_cluster_succeeded_and_halted() -> None:
                     "package_manager": "apt",
                     "pbs_installed": "3.3.2",
                     "pbs_candidate": "3.3.3",
-                    "upgradable_packages": ["proxmox-backup-server", "libzstd1", "openssl"],
+                    "upgradable_packages": ["proxmox-backup-server", "grafana", "libzstd1", "openssl"],
                     "reboot_required": True,
                 },
             ),
@@ -284,6 +284,7 @@ def test_summarize_lxc_cluster_succeeded_and_halted() -> None:
     assert summary.nodes[0].node == "lxc/103 (pbs-server@pve-storage)"
     assert summary.nodes[0].pve_version_change == "PBS 3.3.2 -> 3.3.3"
     assert "proxmox-backup-server" in summary.nodes[0].key_packages
+    assert "grafana" in summary.nodes[0].key_packages
     assert "libzstd1" not in summary.nodes[0].key_packages
     assert "LXC Rolling Upgrade SUCCEEDED" in summary.notification_subject
     assert "Containers:" in summary.fallback_body
