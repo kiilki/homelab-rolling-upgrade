@@ -421,8 +421,9 @@ class TaskStatusInfo(BaseModel):
 
     @property
     def succeeded(self) -> bool:
-        """Return True when the task completed cleanly with exitstatus OK."""
-        return self.is_complete and (self.exitstatus or "").upper() == "OK"
+        """Return True when the task completed with OK or non-fatal WARNINGS."""
+        normalized = (self.exitstatus or "").strip().upper()
+        return self.is_complete and (normalized == "OK" or normalized.startswith("WARNINGS:"))
 
 
 class K3sNodeInfo(BaseModel):

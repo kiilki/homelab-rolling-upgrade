@@ -13,6 +13,7 @@ from cluster_upgrader.models import (
     GuestType,
     MigrationDisposition,
     PreUpgradePowerSnapshot,
+    TaskStatusInfo,
     classify_guest_disposition,
     infer_cpu_vendor,
     is_pg_state_clean,
@@ -267,3 +268,23 @@ def test_upgrader_settings_reads_snapshot_dir_from_env_file(tmp_path: Path) -> N
 )
 def test_infer_cpu_vendor(model: str | None, flags: str | None, expected: str | None) -> None:
     assert infer_cpu_vendor(model, flags) == expected
+
+
+@pytest.mark.parametrize(
+    ("status", "exitstatus", "expected"),
+    [
+        ("stopped", "OK", True),
+        ("stopped", "WARNINGS: 1", True),
+        ("stopped", "WARNINGS: 2", True),
+        ("running", None, False),
+        ("stopped", "migration problems", False),
+        ("stopped", "TASK ERROR: command failed", False),
+    ],
+)
+def test_task_status_succeeded_accepts_ok_and_warnings(
+    status: str,
+    exitstatus: str | None,
+    expected: bool,
+) -> None:
+    task = TaskStatusInfo(upid="UPID:pve1:test", node="pve1", status=status, exitstatus=exitstatus)
+    assert task.succeeded is expected

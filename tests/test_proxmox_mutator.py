@@ -158,6 +158,31 @@ def test_mutator_raises_on_failed_task_exitstatus() -> None:
         mutator.migrate_qemu_guest("pve1", 101, "pve02", dry_run=False)
 
 
+def test_mutator_start_guest_succeeds_with_proxmox_pci_reset_warnings() -> None:
+    # Consumer GPUs often emit non-fatal 'WARNINGS: 1' (PCIe reset ioctl warning) on qmstart
+    api = build_writable_mock_proxmox_api(
+        task_exit_overrides={"/nodes/pve-calc/qemu/302/status/start": "WARNINGS: 1"}
+    )
+    # Also flip VM 302 status to running as Proxmox does even when WARNINGS: 1 is returned
+    orig_write = api._dispatch_write
+
+    def _start_with_warning(method: str, path: tuple[str, ...], params: dict):
+        res = orig_write(method, path, params)
+        if path == ("nodes", "pve-calc", "qemu", "302", "status", "start"):
+            guest = api._find_guest_resource(302)
+            assert guest is not None
+            guest["status"] = "running"
+        return res
+
+    api._dispatch_write = _start_with_warning  # type: ignore[method-assign]
+    read_client = ReadOnlyProxmoxClient(api=api)
+    mutator = ProxmoxMutator(read_client=read_client, sleep_fn=lambda _: None)
+
+    upid = mutator.start_guest("pve-calc", GuestType.QEMU, 302, dry_run=False)
+    assert upid.startswith("UPID:pve-calc:")
+    assert read_client.get_guest_status("pve-calc", GuestType.QEMU, 302) == GuestStatus.RUNNING
+
+
 def test_proxmox_settings_candidate_hosts_and_failover() -> None:
     settings = ProxmoxSettings(
         host="198.51.100.11",
