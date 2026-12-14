@@ -163,6 +163,28 @@ class UpgraderSettings(BaseSettings):
         default=Path("~/.local/state/cluster-upgrader/seen_cves.json"),
         description="State file tracking previously alerted CVE IDs for deduplication",
     )
+    cve_internet_exposed: str = Field(
+        default="",
+        description=(
+            "Optional comma-separated component names or substrings treated as "
+            "internet-exposed for homelab CVE criticality scoring"
+        ),
+    )
+    cve_lan_only: str = Field(
+        default="",
+        description=(
+            "Optional comma-separated component names or substrings forced to "
+            "LAN-internal exposure for homelab CVE criticality scoring"
+        ),
+    )
+
+    def cve_internet_exposed_list(self) -> list[str]:
+        """Return normalized list of operator-marked internet-exposed components."""
+        return [item.strip().lower() for item in self.cve_internet_exposed.split(",") if item.strip()]
+
+    def cve_lan_only_list(self) -> list[str]:
+        """Return normalized list of operator-marked LAN-only components."""
+        return [item.strip().lower() for item in self.cve_lan_only.split(",") if item.strip()]
 
     @classmethod
     def from_env_file(cls, env_file: Path | None = None) -> UpgraderSettings:

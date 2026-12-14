@@ -198,10 +198,11 @@ Acts as a weekly SRE heartbeat and cross-layer architectural auditor:
 
 ### 4.7 Layer 7: Daily Critical CVE & CISA KEV Security Watchdog (`audit-cves`)
 
-Provides continuous zero-API-key security awareness without NVD alert fatigue:
-- **Dynamic SBOM Discovery:** Extracts exact versions of Proxmox VE, K3s (`v1.36.x`), Kubernetes, and pinned Kubernetes workloads (MetalLB, Ceph-CSI, CSI sidecars, etc.), plus product keywords for exposed floating-tag services (Nginx Proxy Manager, Home Assistant, Grafana, Portainer, Tailscale, AdGuard, OpenSSH, Linux kernel).
-- **Dual Authoritative Feeds:** Batch-queries **OSV.dev** (`/v1/querybatch`) for exact version-range matches (computing CVSS v3.x base scores locally when only vector strings are provided) and cross-references **CISA KEV** (`known_exploited_vulnerabilities.json`) for actively exploited vulnerabilities added within the lookback window (`--kev-days 30`).
-- **Deduplication & Emergency Handoff:** Persists alerted CVE IDs atomically to `seen_cves.json` (when `--record-seen` is passed by n8n) so daily polls alert strictly once per new Critical/KEV CVE and render a sanitized **Copy-Paste AI Remediation Prompt** mapped to the exact affected layer.
+Provides continuous zero-API-key security awareness without global-CVSS alert fatigue:
+- **Dynamic SBOM & Exposure Discovery:** Extracts exact versions of Proxmox VE, K3s (`v1.36.x`), Kubernetes, and pinned Kubernetes workloads (MetalLB, Ceph-CSI, CSI sidecars, etc.), plus product keywords for floating-tag services—while dynamically querying Kubernetes `services` (`LoadBalancer`) and `ingresses` to classify each component as `internet_exposed`, `lan_core_infra`, or `lan_internal`.
+- **Dual Authoritative Feeds:** Batch-queries **OSV.dev** (`/v1/querybatch` + `/v1/vulns/<id>`) for exact version-range matches (computing CVSS v3.x base scores and extracting `AV:*` attack vectors locally) and cross-references **CISA KEV** (`known_exploited_vulnerabilities.json`) for actively exploited vulnerabilities added within the lookback window (`--kev-days 30`).
+- **Homelab-Aware SSVC Risk Scoring:** Combines global severity/KEV status, attack vector (`network` vs `local`), and live exposure tier into a deterministic `homelab_risk` (`critical` / `high` / `moderate` / `low`). Local-only kernel privilege escalations on a single-owner private homelab are downgraded to `low` (left for normal weekly rolling upgrades), while network-reachable Critical/KEV flaws on internet-exposed entry points or core cluster infrastructure alert immediately.
+- **Deduplication & Emergency Handoff:** Persists alerted CVE IDs atomically to `seen_cves.json` (when `--record-seen` is passed by n8n) so daily polls alert strictly once per new Homelab-Critical CVE and render a sanitized **Copy-Paste AI Remediation Prompt** showing both homelab risk and global severity.
 
 ---
 

@@ -171,10 +171,11 @@ def build_cve_auditor(
     seen_file: Path | None = None,
 ) -> CveWatchdogAuditor:
     """Assemble the Phase 9 read-only Critical CVE & CISA KEV watchdog."""
+    upgrader_settings = UpgraderSettings.from_env_file(env_file=env_file)
     resolved_seen = (
         seen_file.expanduser()
         if seen_file is not None
-        else UpgraderSettings.from_env_file(env_file=env_file).seen_cves_file
+        else upgrader_settings.seen_cves_file
     )
     read_client = build_proxmox_client(env_file=env_file)
     k3s_client = K3sClient(settings=K3sSettings.from_env_file(env_file=env_file))
@@ -182,6 +183,8 @@ def build_cve_auditor(
         read_client=read_client,
         k3s_client=k3s_client,
         seen_cves_file=resolved_seen,
+        internet_exposed_overrides=upgrader_settings.cve_internet_exposed_list(),
+        lan_only_overrides=upgrader_settings.cve_lan_only_list(),
     )
 
 
@@ -450,22 +453,38 @@ def _render_weekly_supervisor_text(report: WeeklySupervisorReport) -> str:
 
 
 def _render_cve_audit_text(report: CveAuditReport) -> str:
+    downgraded_note = (
+        f", {report.downgraded_count} downgraded below {report.min_severity.upper()} for homelab"
+        if report.downgraded_count
+        else ""
+    )
     lines = [
-        f"CVE Security Watchdog (min_severity={report.min_severity.upper()}, "
+        f"CVE Security Watchdog (min_homelab_risk={report.min_severity.upper()}, "
         f"kev_days={report.kev_window_days}): {report.new_count} new, "
-        f"{report.already_seen_count} previously seen, {report.components_scanned} component(s) scanned"
+        f"{report.already_seen_count} previously seen{downgraded_note}, "
+        f"{report.components_scanned} component(s) scanned"
     ]
     if report.cve_findings:
         for item in report.cve_findings:
             kev = " [CISA KEV]" if item.in_cisa_kev else ""
             score = f" CVSS {item.cvss_score:.1f}" if item.cvss_score is not None else ""
             lines.append(
-                f"  - [{item.severity.upper()}{score}{kev}] {item.cve_id} on {item.component} "
+                f"  - [HOMELAB {item.homelab_risk.upper()} | Global: {item.severity.upper()}{score}{kev} | "
+                f"{item.attack_vector}/{item.exposure}] {item.cve_id} on {item.component} "
                 f"({item.layer}): {item.summary}"
             )
+            if item.homelab_risk_reason:
+                lines.append(f"      why: {item.homelab_risk_reason}")
             lines.append(f"      -> {item.remediation_hint}")
     else:
-        lines.append("  No new Critical/KEV vulnerabilities matched your live homelab stack.")
+        lines.append(
+            f"  No new homelab-{report.min_severity} vulnerabilities matched your live stack."
+        )
+        if report.downgraded_count:
+            lines.append(
+                f"  ({report.downgraded_count} lower-impact match(es) downgraded for your private homelab; "
+                "run with '--min-severity low' to inspect them.)"
+            )
     if report.feed_warnings:
         lines.append("Feed Warnings:")
         for warn in report.feed_warnings:
@@ -1093,7 +1112,10 @@ def audit_cves_command(
         str,
         typer.Option(
             "--min-severity",
-            help="Minimum severity to report: 'critical' (default) or 'high'. CISA KEV always alerts.",
+            help=(
+                "Minimum homelab criticality to report: 'critical' (default), 'high', "
+                "'moderate', or 'low' (inspects downgraded local/LAN-only CVEs)."
+            ),
         ),
     ] = "critical",
     kev_days: Annotated[
@@ -1142,12 +1164,12 @@ def audit_cves_command(
         typer.Option("--env-file", help="Optional path to a .env file."),
     ] = None,
 ) -> None:
-    """Poll OSV.dev and CISA KEV for Critical/KEV vulnerabilities matching your live homelab."""
+    """Poll OSV.dev and CISA KEV and alert on vulnerabilities by HOMELAB criticality."""
     sev_norm = min_severity.strip().lower()
-    if sev_norm not in ("critical", "high"):
+    if sev_norm not in ("critical", "high", "moderate", "low"):
         _emit_error(
             "ConfigurationError",
-            f"--min-severity must be 'critical' or 'high', got {min_severity!r}.",
+            f"--min-severity must be one of 'critical', 'high', 'moderate', or 'low', got {min_severity!r}.",
             json_output=json_output,
         )
         raise typer.Exit(code=2)

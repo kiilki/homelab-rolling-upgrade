@@ -887,6 +887,7 @@ class DiscoveredComponent(BaseModel):
 
     name: str
     layer: Literal["pve", "lxc", "vm", "k3s", "k8s_workload"]
+    exposure: Literal["internet_exposed", "lan_core_infra", "lan_internal"] = "lan_internal"
     version: str | None = None
     osv_ecosystem: str | None = None
     osv_package: str | None = None
@@ -895,7 +896,7 @@ class DiscoveredComponent(BaseModel):
 
 
 class CveFinding(BaseModel):
-    """Single matched Critical/High/CISA-KEV vulnerability affecting a live homelab component."""
+    """Single matched vulnerability with both global severity and homelab-adjusted risk."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -905,6 +906,10 @@ class CveFinding(BaseModel):
     severity: Literal["critical", "high", "moderate", "low", "unknown"]
     cvss_score: float | None = None
     in_cisa_kev: bool = False
+    attack_vector: Literal["network", "adjacent", "local", "physical", "unknown"] = "unknown"
+    exposure: Literal["internet_exposed", "lan_core_infra", "lan_internal"] = "lan_internal"
+    homelab_risk: Literal["critical", "high", "moderate", "low"] = "low"
+    homelab_risk_reason: str = ""
     component: str
     layer: Literal["pve", "lxc", "vm", "k3s", "k8s_workload"]
     installed_version: str | None = None
@@ -921,13 +926,14 @@ class CveAuditReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
-    min_severity: Literal["critical", "high"] = "critical"
+    min_severity: Literal["critical", "high", "moderate", "low"] = "critical"
     kev_window_days: int = Field(default=30, ge=1)
     components_scanned: int = Field(default=0, ge=0)
     components: list[DiscoveredComponent] = Field(default_factory=list)
     cve_findings: list[CveFinding] = Field(default_factory=list)
     new_count: int = Field(default=0, ge=0)
     already_seen_count: int = Field(default=0, ge=0)
+    downgraded_count: int = Field(default=0, ge=0)
     kev_match_count: int = Field(default=0, ge=0)
     feed_warnings: list[str] = Field(default_factory=list)
     ai_remediation_prompt: str = ""

@@ -607,7 +607,10 @@ def test_cli_audit_cves_json_prompt_only_and_invalid_severity(
     assert res_prompt.exit_code == 0, res_prompt.output
     assert "CVE-2026-88888" in res_prompt.stdout
 
-    res_bad = runner.invoke(cli.app, ["audit-cves", "--min-severity", "low", "--json"])
+    res_low = runner.invoke(cli.app, ["audit-cves", "--min-severity", "low", "--json"])
+    assert res_low.exit_code == 0, res_low.output
+
+    res_bad = runner.invoke(cli.app, ["audit-cves", "--min-severity", "bogus", "--json"])
     assert res_bad.exit_code == 2
     err = CliErrorReport.model_validate_json(res_bad.stdout)
     assert err.error_type == "ConfigurationError"

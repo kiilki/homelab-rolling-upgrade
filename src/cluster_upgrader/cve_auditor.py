@@ -38,31 +38,67 @@ _SEVERITY_RANK: dict[str, int] = {
     "unknown": 0,
 }
 
-# Mapping from container repository substring -> (osv_ecosystem, osv_package, kev_keywords)
-_KNOWN_IMAGE_MAPPINGS: tuple[tuple[str, str | None, str | None, list[str]], ...] = (
-    ("metallb/controller", "Go", "go.universe.tf/metallb", ["metallb"]),
-    ("metallb/speaker", "Go", "go.universe.tf/metallb", ["metallb"]),
-    ("cephcsi/cephcsi", "Go", "github.com/ceph/ceph-csi", ["ceph"]),
-    ("sig-storage/csi-provisioner", "Go", "github.com/kubernetes-csi/external-provisioner", []),
-    ("sig-storage/csi-attacher", "Go", "github.com/kubernetes-csi/external-attacher", []),
-    ("sig-storage/csi-resizer", "Go", "github.com/kubernetes-csi/external-resizer", []),
-    ("sig-storage/csi-snapshotter", "Go", "github.com/kubernetes-csi/external-snapshotter", []),
-    ("sig-storage/csi-node-driver-registrar", "Go", "github.com/kubernetes-csi/node-driver-registrar", []),
-    ("grafana/grafana", "Go", "github.com/grafana/grafana", ["grafana"]),
-    ("portainer/portainer", "Go", "github.com/portainer/portainer", ["portainer"]),
-    ("library/influxdb", "Go", "github.com/influxdata/influxdb", ["influxdb"]),
-    ("home-assistant/home-assistant", "PyPI", "homeassistant", ["home assistant"]),
-    ("nginx-proxy-manager", None, None, ["nginx proxy manager", "nginx"]),
-    ("emhass", "PyPI", "emhass", []),
+ExposureTier = Literal["internet_exposed", "lan_core_infra", "lan_internal"]
+AttackVector = Literal["network", "adjacent", "local", "physical", "unknown"]
+HomelabRisk = Literal["critical", "high", "moderate", "low"]
+
+# Mapping from container repository substring -> (osv_ecosystem, osv_package, kev_keywords, default_exposure)
+_KNOWN_IMAGE_MAPPINGS: tuple[tuple[str, str | None, str | None, list[str], ExposureTier], ...] = (
+    ("metallb/controller", "Go", "go.universe.tf/metallb", ["metallb"], "lan_core_infra"),
+    ("metallb/speaker", "Go", "go.universe.tf/metallb", ["metallb"], "lan_core_infra"),
+    ("cephcsi/cephcsi", "Go", "github.com/ceph/ceph-csi", ["ceph"], "lan_core_infra"),
+    ("sig-storage/csi-provisioner", "Go", "github.com/kubernetes-csi/external-provisioner", [], "lan_core_infra"),
+    ("sig-storage/csi-attacher", "Go", "github.com/kubernetes-csi/external-attacher", [], "lan_core_infra"),
+    ("sig-storage/csi-resizer", "Go", "github.com/kubernetes-csi/external-resizer", [], "lan_core_infra"),
+    ("sig-storage/csi-snapshotter", "Go", "github.com/kubernetes-csi/external-snapshotter", [], "lan_core_infra"),
+    ("sig-storage/csi-node-driver-registrar", "Go", "github.com/kubernetes-csi/node-driver-registrar", [], "lan_core_infra"),
+    ("grafana/grafana", "Go", "github.com/grafana/grafana", ["grafana"], "lan_internal"),
+    ("portainer/portainer", "Go", "github.com/portainer/portainer", ["portainer"], "lan_internal"),
+    ("library/influxdb", "Go", "github.com/influxdata/influxdb", ["influxdb"], "lan_internal"),
+    ("home-assistant/home-assistant", "PyPI", "homeassistant", ["home assistant"], "internet_exposed"),
+    ("nginx-proxy-manager", None, None, ["nginx proxy manager", "nginx"], "internet_exposed"),
+    ("emhass", "PyPI", "emhass", [], "lan_internal"),
 )
 
-_GUEST_NAME_KEV_HINTS: tuple[tuple[str, str, list[str], str], ...] = (
-    ("pbs", "proxmox-backup-server", ["proxmox"], "Run 'cluster-upgrader upgrade-lxcs --no-dry-run'."),
-    ("tailscale", "tailscale", ["tailscale"], "Run 'cluster-upgrader upgrade-lxcs --no-dry-run'."),
-    ("adguard", "adguard-home", ["adguard"], "Run 'cluster-upgrader upgrade-lxcs --no-dry-run'."),
-    ("prometheus", "prometheus", ["prometheus"], "Run 'cluster-upgrader upgrade-lxcs --no-dry-run'."),
-    ("ollama", "ollama", ["ollama", "nvidia"], "Run 'cluster-upgrader upgrade-vms --no-dry-run'."),
-    ("haos", "home-assistant-os", ["home assistant"], "Update Home Assistant OS via Home Assistant UI."),
+_GUEST_NAME_KEV_HINTS: tuple[tuple[str, str, list[str], ExposureTier, str], ...] = (
+    ("pbs", "proxmox-backup-server", ["proxmox"], "lan_core_infra", "Run 'cluster-upgrader upgrade-lxcs --no-dry-run'."),
+    ("tailscale", "tailscale", ["tailscale"], "internet_exposed", "Run 'cluster-upgrader upgrade-lxcs --no-dry-run'."),
+    ("adguard", "adguard-home", ["adguard"], "lan_internal", "Run 'cluster-upgrader upgrade-lxcs --no-dry-run'."),
+    ("prometheus", "prometheus", ["prometheus"], "lan_internal", "Run 'cluster-upgrader upgrade-lxcs --no-dry-run'."),
+    ("ollama", "ollama", ["ollama", "nvidia"], "lan_internal", "Run 'cluster-upgrader upgrade-vms --no-dry-run'."),
+    ("haos", "home-assistant-os", ["home assistant"], "internet_exposed", "Update Home Assistant OS via Home Assistant UI."),
+)
+
+_REMOTE_VECTOR_PATTERNS: tuple[str, ...] = (
+    r"\bremote code execution\b",
+    r"\brce\b",
+    r"\bunauthenticated\b",
+    r"\bpre-?auth\b",
+    r"\bauthentication bypass\b",
+    r"\bauth bypass\b",
+    r"\bsql injection\b",
+    r"\bcommand injection\b",
+    r"\bcode injection\b",
+    r"\bserver-side request forgery\b",
+    r"\bssrf\b",
+    r"\bpath traversal\b",
+    r"\bdirectory traversal\b",
+    r"\bremote attacker\b",
+    r"\bcrafted http\b",
+    r"\bcrafted request\b",
+    r"\bdeserialization\b",
+    r"\bapi\b",
+    r"\bremote\b",
+)
+
+_LOCAL_VECTOR_PATTERNS: tuple[str, ...] = (
+    r"\blocal privilege escalation\b",
+    r"\blocal attacker\b",
+    r"\blocal user\b",
+    r"\be?bpf\b",
+    r"\blinux kernel\b",
+    r"\bkernel\b",
+    r"\bsandbox escape\b",
 )
 
 
@@ -164,6 +200,138 @@ def extract_osv_severity(vuln: dict[str, Any]) -> tuple[Literal["critical", "hig
             return "low", None
 
     return "unknown", None
+
+
+def extract_osv_attack_vector(vuln: dict[str, Any]) -> AttackVector:
+    """Extract the highest-reachability CVSS attack vector from an OSV vulnerability object."""
+    rank = {"network": 4, "adjacent": 3, "local": 2, "physical": 1, "unknown": 0}
+    av_codes: dict[str, AttackVector] = {
+        "N": "network",
+        "A": "adjacent",
+        "L": "local",
+        "P": "physical",
+    }
+    best: AttackVector = "unknown"
+    for entry in vuln.get("severity") or []:
+        if not isinstance(entry, dict):
+            continue
+        raw = str(entry.get("score") or "").strip()
+        m = re.search(r"/AV:([NALP])(?:/|$)", raw)
+        if m:
+            candidate = av_codes[m.group(1)]
+            if rank[candidate] > rank[best]:
+                best = candidate
+    return best
+
+
+def infer_kev_attack_vector(entry: dict[str, Any]) -> AttackVector:
+    """Heuristically classify a CISA KEV entry's attack vector when no CVSS vector is available."""
+    text = " ".join(
+        str(entry.get(k) or "")
+        for k in ("vendorProject", "product", "vulnerabilityName", "shortDescription")
+    ).lower()
+    if any(re.search(pat, text) for pat in _REMOTE_VECTOR_PATTERNS):
+        return "network"
+    if any(re.search(pat, text) for pat in _LOCAL_VECTOR_PATTERNS):
+        return "local"
+    return "unknown"
+
+
+def assess_homelab_risk(
+    *,
+    global_severity: Literal["critical", "high", "moderate", "low", "unknown"],
+    in_cisa_kev: bool,
+    attack_vector: AttackVector,
+    exposure: ExposureTier,
+    component_name: str,
+) -> tuple[HomelabRisk, str]:
+    """Compute SSVC-style homelab criticality from global severity, attack vector, and exposure."""
+    global_tag = "CISA KEV" if in_cisa_kev else global_severity.upper()
+
+    if attack_vector in ("local", "physical"):
+        if exposure == "internet_exposed":
+            return (
+                "moderate",
+                f"Local-only exploit vector on exposed component '{component_name}' "
+                "(requires prior compromise to chain); patch on next maintenance window.",
+            )
+        return (
+            "low",
+            f"Local-only vulnerability ({global_tag}) on private single-owner homelab "
+            "without untrusted local users; routine weekly rolling upgrades are sufficient.",
+        )
+
+    is_severe_global = in_cisa_kev or global_severity == "critical"
+    is_high_global = global_severity == "high"
+
+    if exposure == "internet_exposed":
+        if is_severe_global:
+            return (
+                "critical",
+                f"Network-reachable {global_tag} vulnerability on internet-exposed entry point "
+                f"'{component_name}' — immediate patching recommended.",
+            )
+        if is_high_global:
+            return (
+                "high",
+                f"Network-reachable HIGH vulnerability on internet-exposed entry point "
+                f"'{component_name}' — prioritize patching.",
+            )
+        return (
+            "moderate",
+            f"Lower-severity vulnerability on internet-exposed component '{component_name}'.",
+        )
+
+    if exposure == "lan_core_infra":
+        if is_severe_global:
+            return (
+                "critical",
+                f"Network-reachable {global_tag} vulnerability on core cluster infrastructure "
+                f"'{component_name}' — high cluster blast radius.",
+            )
+        if is_high_global:
+            return (
+                "high",
+                f"Network-reachable HIGH vulnerability on core cluster infrastructure "
+                f"'{component_name}'.",
+            )
+        return (
+            "low",
+            f"Lower-severity vulnerability on LAN-only core infrastructure '{component_name}'.",
+        )
+
+    # lan_internal
+    if is_severe_global:
+        return (
+            "high",
+            f"Global {global_tag} vulnerability downgraded to HIGH for homelab because "
+            f"'{component_name}' is LAN-only (not internet-exposed).",
+        )
+    if is_high_global:
+        return (
+            "moderate",
+            f"Global HIGH vulnerability downgraded to MODERATE for homelab because "
+            f"'{component_name}' is LAN-only.",
+        )
+    return (
+        "low",
+        f"Low-risk LAN-only vulnerability on '{component_name}'.",
+    )
+
+
+def _apply_exposure_overrides(
+    name: str,
+    default_exposure: ExposureTier,
+    *,
+    internet_exposed_overrides: list[str],
+    lan_only_overrides: list[str],
+) -> ExposureTier:
+    lowered = name.lower()
+    if any(tok in lowered for tok in lan_only_overrides):
+        return "lan_internal"
+    if any(tok in lowered for tok in internet_exposed_overrides):
+        return "internet_exposed"
+    return default_exposure
 
 
 def extract_osv_fixed_version(vuln: dict[str, Any], package_name: str | None) -> str | None:
@@ -280,21 +448,27 @@ class OsvClient:
                 vuln_ids_needed.update(ids)
 
         for vid in sorted(vuln_ids_needed):
-            if vid in self._vuln_cache:
-                continue
-            try:
-                vresp = self._session.get(f"{_OSV_VULN_BASE_URL}/{vid}", timeout=self._timeout)
-                if vresp.status_code == 200:
-                    data = vresp.json()
-                    if isinstance(data, dict):
-                        self._vuln_cache[vid] = data
-            except (requests.RequestException, ValueError):
-                continue
+            self.fetch_vuln(vid)
 
         return {
             comp_idx: [self._vuln_cache[vid] for vid in ids if vid in self._vuln_cache]
             for comp_idx, ids in stubs_by_comp.items()
         }
+
+    def fetch_vuln(self, vuln_id: str) -> dict[str, Any] | None:
+        """Fetch and cache a single OSV/CVE vulnerability record by ID (best-effort)."""
+        if vuln_id in self._vuln_cache:
+            return self._vuln_cache[vuln_id]
+        try:
+            vresp = self._session.get(f"{_OSV_VULN_BASE_URL}/{vuln_id}", timeout=self._timeout)
+            if vresp.status_code == 200:
+                data = vresp.json()
+                if isinstance(data, dict):
+                    self._vuln_cache[vuln_id] = data
+                    return data
+        except (requests.RequestException, ValueError):
+            return None
+        return None
 
 
 class CisaKevClient:
@@ -324,7 +498,7 @@ def render_cve_ai_prompt(report: CveAuditReport) -> str:
         return ""
 
     lines = [
-        "My homelab security watchdog (Proxmox VE + Ceph + LXC + Linux VMs + K3s) detected the following Critical / CISA KEV vulnerabilities matching live running components:",
+        "My homelab security watchdog (Proxmox VE + Ceph + LXC + Linux VMs + K3s) detected the following vulnerabilities ranked by HOMELAB criticality:",
         "",
     ]
     for item in report.cve_findings:
@@ -337,9 +511,13 @@ def render_cve_ai_prompt(report: CveAuditReport) -> str:
             else "floating tag / product match"
         )
         lines.append(
-            f"- **{item.cve_id}** [{item.severity.upper()}{score_str}{kev_tag}] "
+            f"- **{item.cve_id}** [HOMELAB {item.homelab_risk.upper()} | "
+            f"Global: {item.severity.upper()}{score_str}{kev_tag} | "
+            f"vector={item.attack_vector}, exposure={item.exposure}] "
             f"on `{item.component}` ({item.layer}, {ver_note}): {item.summary}"
         )
+        if item.homelab_risk_reason:
+            lines.append(f"  Homelab risk assessment: {item.homelab_risk_reason}")
         if item.reference_url:
             lines.append(f"  Advisory: {item.reference_url}")
         lines.append(f"  Suggested action: {item.remediation_hint}")
@@ -349,7 +527,7 @@ def render_cve_ai_prompt(report: CveAuditReport) -> str:
             "",
             "Please help me triage and remediate these vulnerabilities safely:",
             "1. Confirm whether each CVE truly impacts my homelab configuration (or if a mitigation/exposure check applies).",
-            "2. Prioritize remediation order starting with any CISA KEV or network-exposed services.",
+            "2. Prioritize remediation order starting with any internet-exposed or CISA KEV services.",
             "3. Give me exact verification checks and step-by-step remediation commands.",
         ]
     )
@@ -357,7 +535,7 @@ def render_cve_ai_prompt(report: CveAuditReport) -> str:
 
 
 class CveWatchdogAuditor:
-    """Discovers live homelab SBOM and polls OSV.dev + CISA KEV for Critical/KEV CVEs."""
+    """Discovers live homelab SBOM and polls OSV.dev + CISA KEV with homelab-aware SSVC risk scoring."""
 
     def __init__(
         self,
@@ -367,6 +545,8 @@ class CveWatchdogAuditor:
         osv_client: OsvClient | None = None,
         kev_client: CisaKevClient | None = None,
         seen_cves_file: Path | None = None,
+        internet_exposed_overrides: list[str] | None = None,
+        lan_only_overrides: list[str] | None = None,
         now_fn: Any = None,
     ) -> None:
         self._read_client = read_client
@@ -374,7 +554,56 @@ class CveWatchdogAuditor:
         self._osv = osv_client or OsvClient()
         self._kev = kev_client or CisaKevClient()
         self._seen_file = seen_cves_file
+        self._internet_exposed = [s.strip().lower() for s in (internet_exposed_overrides or []) if s.strip()]
+        self._lan_only = [s.strip().lower() for s in (lan_only_overrides or []) if s.strip()]
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
+
+    def _discover_exposed_k8s_selectors(self) -> list[tuple[str, dict[str, str]]]:
+        """Discover (namespace, label_selector) pairs backed by a LoadBalancer Service or Ingress."""
+        if self._k3s is None:
+            return []
+        ingress_services: set[tuple[str, str]] = set()
+        try:
+            ingresses = self._k3s.get_json(["ingresses", "-A"])
+            for item in ingresses.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                ns = str((item.get("metadata") or {}).get("namespace") or "")
+                spec = item.get("spec") or {}
+                default_svc = ((spec.get("defaultBackend") or {}).get("service") or {}).get("name")
+                if ns and default_svc:
+                    ingress_services.add((ns, str(default_svc)))
+                for rule in spec.get("rules") or []:
+                    if not isinstance(rule, dict):
+                        continue
+                    for path in ((rule.get("http") or {}).get("paths") or []):
+                        if not isinstance(path, dict):
+                            continue
+                        svc_name = ((path.get("backend") or {}).get("service") or {}).get("name")
+                        if ns and svc_name:
+                            ingress_services.add((ns, str(svc_name)))
+        except K3sClientError:
+            pass
+
+        selectors: list[tuple[str, dict[str, str]]] = []
+        try:
+            services = self._k3s.get_json(["services", "-A"])
+            for item in services.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                meta = item.get("metadata") or {}
+                ns = str(meta.get("namespace") or "")
+                name = str(meta.get("name") or "")
+                spec = item.get("spec") or {}
+                svc_type = str(spec.get("type") or "")
+                selector = spec.get("selector") or {}
+                if not isinstance(selector, dict) or not selector:
+                    continue
+                if svc_type == "LoadBalancer" or (ns, name) in ingress_services:
+                    selectors.append((ns, {str(k): str(v) for k, v in selector.items()}))
+        except K3sClientError:
+            pass
+        return selectors
 
     def collect_components(self) -> tuple[list[DiscoveredComponent], list[str]]:
         """Dynamically build the homelab software bill of materials (read-only)."""
@@ -383,6 +612,12 @@ class CveWatchdogAuditor:
         seen_keys: set[tuple[str, str | None, str | None]] = set()
 
         def add_comp(comp: DiscoveredComponent) -> None:
+            comp.exposure = _apply_exposure_overrides(
+                comp.name,
+                comp.exposure,
+                internet_exposed_overrides=self._internet_exposed,
+                lan_only_overrides=self._lan_only,
+            )
             key = (comp.name, comp.osv_package, comp.version)
             if key not in seen_keys:
                 seen_keys.add(key)
@@ -399,6 +634,7 @@ class CveWatchdogAuditor:
                     DiscoveredComponent(
                         name="proxmox-ve",
                         layer="pve",
+                        exposure="lan_core_infra",
                         version=pve_ver,
                         kev_keywords=["proxmox", "qemu", "kvm"],
                         remediation_hint="Run 'cluster-upgrader upgrade-cluster --no-dry-run'.",
@@ -408,20 +644,27 @@ class CveWatchdogAuditor:
                     DiscoveredComponent(
                         name="debian-linux-hosts",
                         layer="pve",
+                        exposure="lan_core_infra",
                         kev_keywords=["linux kernel", "openssh", "openssl"],
-                        remediation_hint="Run 'cluster-upgrader upgrade-cluster --no-dry-run' and 'upgrade-vms --no-dry-run'.",
+                        remediation_hint=(
+                            "Verify whether your running kernel/package is already patched in "
+                            "Debian/Proxmox repos; if a fix is available and urgent, run "
+                            "'upgrade-cluster --no-dry-run' / 'upgrade-vms --no-dry-run', "
+                            "otherwise let the next scheduled weekly upgrade apply it."
+                        ),
                     )
                 )
                 for guest in discovery.guests:
                     if guest.is_template or guest.status != GuestStatus.RUNNING:
                         continue
                     gname_lower = guest.name.lower()
-                    for needle, comp_name, kw, hint in _GUEST_NAME_KEV_HINTS:
+                    for needle, comp_name, kw, default_exp, hint in _GUEST_NAME_KEV_HINTS:
                         if needle in gname_lower:
                             add_comp(
                                 DiscoveredComponent(
                                     name=comp_name,
                                     layer="lxc" if guest.guest_type.value == "lxc" else "vm",
+                                    exposure=default_exp,
                                     kev_keywords=kw,
                                     remediation_hint=hint,
                                 )
@@ -442,6 +685,7 @@ class CveWatchdogAuditor:
                             DiscoveredComponent(
                                 name="k3s",
                                 layer="k3s",
+                                exposure="lan_core_infra",
                                 version=norm,
                                 osv_ecosystem="Go",
                                 osv_package="github.com/k3s-io/k3s",
@@ -453,6 +697,7 @@ class CveWatchdogAuditor:
                             DiscoveredComponent(
                                 name="kubernetes",
                                 layer="k3s",
+                                exposure="lan_core_infra",
                                 version=f"{maj}.{min_}.{pat}",
                                 osv_ecosystem="Go",
                                 osv_package="k8s.io/kubernetes",
@@ -463,6 +708,7 @@ class CveWatchdogAuditor:
                     except Exception:
                         pass
 
+                exposed_selectors = self._discover_exposed_k8s_selectors()
                 try:
                     workloads = self._k3s.get_json(["deployments,daemonsets,statefulsets", "-A"])
                 except K3sClientError as exc:
@@ -476,7 +722,16 @@ class CveWatchdogAuditor:
                         if ns == "kube-system":
                             continue
                         wname = str(meta.get("name", ""))
-                        pod_spec = ((item.get("spec") or {}).get("template") or {}).get("spec") or {}
+                        tmpl = (item.get("spec") or {}).get("template") or {}
+                        pod_labels = (tmpl.get("metadata") or {}).get("labels") or {}
+                        if not isinstance(pod_labels, dict):
+                            pod_labels = {}
+                        is_k8s_exposed = any(
+                            svc_ns == ns
+                            and all(pod_labels.get(k) == v for k, v in sel.items())
+                            for svc_ns, sel in exposed_selectors
+                        )
+                        pod_spec = tmpl.get("spec") or {}
                         for container in pod_spec.get("containers") or []:
                             if not isinstance(container, dict):
                                 continue
@@ -491,7 +746,7 @@ class CveWatchdogAuditor:
                                 else None
                             )
                             repo_lower = ref.repository.lower()
-                            for substr, eco, pkg, kw in _KNOWN_IMAGE_MAPPINGS:
+                            for substr, eco, pkg, kw, default_exp in _KNOWN_IMAGE_MAPPINGS:
                                 if substr in repo_lower:
                                     # Go module versions in OSV use 'v' prefix for tagged Go modules
                                     osv_ver = (
@@ -499,10 +754,14 @@ class CveWatchdogAuditor:
                                         if exact_ver is not None
                                         else None
                                     )
+                                    exposure: ExposureTier = (
+                                        "internet_exposed" if is_k8s_exposed else default_exp
+                                    )
                                     add_comp(
                                         DiscoveredComponent(
                                             name=f"{ns}/{wname}",
                                             layer="k8s_workload",
+                                            exposure=exposure,
                                             version=osv_ver,
                                             osv_ecosystem=eco if osv_ver else None,
                                             osv_package=pkg if osv_ver else None,
@@ -520,12 +779,12 @@ class CveWatchdogAuditor:
     def audit(
         self,
         *,
-        min_severity: Literal["critical", "high"] = "critical",
+        min_severity: HomelabRisk = "critical",
         kev_window_days: int = 30,
         record_seen: bool = False,
         include_seen: bool = False,
     ) -> CveAuditReport:
-        """Poll OSV.dev and CISA KEV for live homelab components and apply deduplication."""
+        """Poll OSV.dev and CISA KEV, score homelab criticality, and apply deduplication."""
         now = self._now_fn()
         components, warnings = self.collect_components()
         min_rank = _SEVERITY_RANK[min_severity]
@@ -553,6 +812,7 @@ class CveWatchdogAuditor:
 
         raw_findings: list[CveFinding] = []
         seen_finding_keys: set[tuple[str, str]] = set()
+        downgraded_count = 0
 
         # 2. Query OSV.dev batch for exact pinned versions
         try:
@@ -568,15 +828,33 @@ class CveWatchdogAuditor:
                 aliases = [str(a) for a in (vuln.get("aliases") or []) if isinstance(a, str)]
                 cve_id = next((a for a in aliases if a.upper().startswith("CVE-")), advisory_id)
                 severity, score = extract_osv_severity(vuln)
+                attack_vector = extract_osv_attack_vector(vuln)
                 in_kev = cve_id.upper() in all_kev_cves
 
-                if not in_kev and _SEVERITY_RANK[severity] < min_rank:
+                # Only consider High/Critical/KEV globally (ignore global Moderate/Low noise)
+                if not in_kev and _SEVERITY_RANK[severity] < _SEVERITY_RANK["high"]:
                     continue
 
                 dedup_key = (cve_id.upper(), comp.name)
                 if dedup_key in seen_finding_keys:
                     continue
                 seen_finding_keys.add(dedup_key)
+
+                effective_global = (
+                    ("high" if attack_vector == "local" else "critical")
+                    if (in_kev and severity == "unknown")
+                    else severity
+                )
+                homelab_risk, risk_reason = assess_homelab_risk(
+                    global_severity=effective_global,
+                    in_cisa_kev=in_kev,
+                    attack_vector=attack_vector,
+                    exposure=comp.exposure,
+                    component_name=comp.name,
+                )
+                if _SEVERITY_RANK[homelab_risk] < min_rank:
+                    downgraded_count += 1
+                    continue
 
                 refs = [
                     str(r.get("url"))
@@ -592,9 +870,13 @@ class CveWatchdogAuditor:
                         cve_id=cve_id,
                         advisory_id=advisory_id,
                         source="osv",
-                        severity="critical" if (in_kev and severity == "unknown") else severity,
+                        severity=effective_global,
                         cvss_score=score,
                         in_cisa_kev=in_kev,
+                        attack_vector=attack_vector,
+                        exposure=comp.exposure,
+                        homelab_risk=homelab_risk,
+                        homelab_risk_reason=risk_reason,
                         component=comp.name,
                         layer=comp.layer,
                         installed_version=comp.version,
@@ -606,6 +888,7 @@ class CveWatchdogAuditor:
                 )
 
         # 3. Match recent CISA KEV zero-days against discovered product keywords
+        fetch_osv_vuln = getattr(self._osv, "fetch_vuln", None)
         for entry in recent_kevs:
             cve_id = str(entry.get("cveID") or "").strip().upper()
             haystack = " ".join(
@@ -625,6 +908,31 @@ class CveWatchdogAuditor:
                 if dedup_key in seen_finding_keys:
                     continue
                 seen_finding_keys.add(dedup_key)
+
+                # Enrich KEV entry with OSV CVSS/vector when available; fall back to KEV text heuristics
+                osv_record = fetch_osv_vuln(cve_id) if callable(fetch_osv_vuln) else None
+                kev_score: float | None = None
+                kev_global_sev: Literal["critical", "high", "moderate", "low", "unknown"] = "unknown"
+                attack_vector: AttackVector = "unknown"
+                if isinstance(osv_record, dict):
+                    kev_global_sev, kev_score = extract_osv_severity(osv_record)
+                    attack_vector = extract_osv_attack_vector(osv_record)
+                if attack_vector == "unknown":
+                    attack_vector = infer_kev_attack_vector(entry)
+                if kev_global_sev == "unknown":
+                    kev_global_sev = "high" if attack_vector == "local" else "critical"
+
+                homelab_risk, risk_reason = assess_homelab_risk(
+                    global_severity=kev_global_sev,
+                    in_cisa_kev=True,
+                    attack_vector=attack_vector,
+                    exposure=comp.exposure,
+                    component_name=comp.name,
+                )
+                if _SEVERITY_RANK[homelab_risk] < min_rank:
+                    downgraded_count += 1
+                    continue
+
                 desc = str(
                     entry.get("vulnerabilityName")
                     or entry.get("shortDescription")
@@ -635,9 +943,13 @@ class CveWatchdogAuditor:
                         cve_id=cve_id,
                         advisory_id=cve_id,
                         source="cisa_kev",
-                        severity="critical",
-                        cvss_score=None,
+                        severity=kev_global_sev,
+                        cvss_score=kev_score,
                         in_cisa_kev=True,
+                        attack_vector=attack_vector,
+                        exposure=comp.exposure,
+                        homelab_risk=homelab_risk,
+                        homelab_risk_reason=risk_reason,
                         component=comp.name,
                         layer=comp.layer,
                         installed_version=comp.version,
@@ -657,6 +969,7 @@ class CveWatchdogAuditor:
         for finding in sorted(
             raw_findings,
             key=lambda f: (
+                -_SEVERITY_RANK[f.homelab_risk],
                 not f.in_cisa_kev,
                 -_SEVERITY_RANK[f.severity],
                 -(f.cvss_score or 0.0),
@@ -691,6 +1004,7 @@ class CveWatchdogAuditor:
             cve_findings=final_findings,
             new_count=new_count,
             already_seen_count=already_seen_count,
+            downgraded_count=downgraded_count,
             kev_match_count=kev_count,
             feed_warnings=warnings,
         )

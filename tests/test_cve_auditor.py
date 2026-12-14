@@ -10,9 +10,12 @@ from cluster_upgrader.cve_auditor import (
     CisaKevClient,
     CveWatchdogAuditor,
     OsvClient,
+    assess_homelab_risk,
     compute_cvss_v3_base_score,
+    extract_osv_attack_vector,
     extract_osv_fixed_version,
     extract_osv_severity,
+    infer_kev_attack_vector,
 )
 from cluster_upgrader.k3s_client import K3sClient
 from cluster_upgrader.models import DiscoveredComponent
@@ -24,9 +27,14 @@ from tests.test_k8s_auditor import _FakeAuditKubectlRunner
 class _FakeOsvClient(OsvClient):
     """In-memory OSV.dev client returning deterministic vulnerability records."""
 
-    def __init__(self, vulns_by_pkg: dict[str, list[dict[str, Any]]]) -> None:
+    def __init__(
+        self,
+        vulns_by_pkg: dict[str, list[dict[str, Any]]],
+        vulns_by_id: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         super().__init__()
         self._vulns_by_pkg = vulns_by_pkg
+        self._vulns_by_id = vulns_by_id or {}
 
     def query_batch(
         self,
@@ -37,6 +45,9 @@ class _FakeOsvClient(OsvClient):
             if comp.osv_package and comp.osv_package in self._vulns_by_pkg:
                 results[idx] = self._vulns_by_pkg[comp.osv_package]
         return results
+
+    def fetch_vuln(self, vuln_id: str) -> dict[str, Any] | None:
+        return self._vulns_by_id.get(vuln_id)
 
 
 class _FakeKevClient(CisaKevClient):
@@ -198,3 +209,185 @@ def test_cve_watchdog_filters_severity_matches_recent_kev_and_deduplicates(tmp_p
     assert len(with_seen.cve_findings) == 3
     assert with_seen.new_count == 0
     assert all(not f.is_new for f in with_seen.cve_findings)
+
+
+def test_homelab_ssvc_risk_downgrades_local_kernel_kev_and_lan_internal(tmp_path: Path) -> None:
+    """Local Linux Kernel BPF KEV & LAN-only apps must not trigger Homelab-Critical alerts."""
+    now = datetime(2026, 12, 14, 8, 0, 0, tzinfo=UTC)
+    seen_file = tmp_path / "seen_cves.json"
+
+    # Verify helper vector & SSVC classification directly
+    assert (
+        extract_osv_attack_vector(
+            {"severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"}]}
+        )
+        == "local"
+    )
+    assert (
+        infer_kev_attack_vector(
+            {
+                "vendorProject": "Linux",
+                "product": "Kernel",
+                "vulnerabilityName": "Linux Kernel BPF Reuseport Race Condition Vulnerability",
+            }
+        )
+        == "local"
+    )
+    risk_local, reason_local = assess_homelab_risk(
+        global_severity="high",
+        in_cisa_kev=True,
+        attack_vector="local",
+        exposure="lan_core_infra",
+        component_name="debian-linux-hosts",
+    )
+    assert risk_local == "low"
+    assert "single-owner" in reason_local
+
+    # Build a fake K8s runner that exposes 'npm/npm' via a LoadBalancer Service,
+    # while 'energy-stack/grafana' stays LAN-only.
+    import json
+    from cluster_upgrader.models import CommandResult
+
+    class _ExposureKubectlRunner(_FakeAuditKubectlRunner):
+        def __call__(self, command: list[str], timeout: int) -> CommandResult:
+            if "services" in command:
+                return CommandResult(
+                    command=command,
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "metadata": {"namespace": "energy-stack", "name": "grafana-svc"},
+                                    "spec": {"type": "ClusterIP", "selector": {"app": "grafana"}},
+                                },
+                                {
+                                    "metadata": {"namespace": "npm", "name": "npm-svc"},
+                                    "spec": {"type": "LoadBalancer", "selector": {"app": "npm"}},
+                                },
+                            ]
+                        }
+                    ),
+                )
+            if "ingresses" in command:
+                return CommandResult(command=command, returncode=0, stdout=json.dumps({"items": []}))
+            if "deployments,daemonsets,statefulsets" in command:
+                return CommandResult(
+                    command=command,
+                    returncode=0,
+                    stdout=json.dumps(
+                        {
+                            "items": [
+                                {
+                                    "kind": "Deployment",
+                                    "metadata": {"namespace": "energy-stack", "name": "grafana"},
+                                    "spec": {
+                                        "template": {
+                                            "metadata": {"labels": {"app": "grafana"}},
+                                            "spec": {
+                                                "containers": [
+                                                    {"name": "grafana", "image": "grafana/grafana:11.4.0"}
+                                                ]
+                                            },
+                                        }
+                                    },
+                                },
+                                {
+                                    "kind": "Deployment",
+                                    "metadata": {"namespace": "npm", "name": "npm"},
+                                    "spec": {
+                                        "template": {
+                                            "metadata": {"labels": {"app": "npm"}},
+                                            "spec": {
+                                                "containers": [
+                                                    {"name": "npm", "image": "jc21/nginx-proxy-manager:latest"}
+                                                ]
+                                            },
+                                        }
+                                    },
+                                },
+                            ]
+                        }
+                    ),
+                )
+            return super().__call__(command, timeout)
+
+    api = build_writable_mock_proxmox_api()
+    k3s_client = K3sClient(runner=_ExposureKubectlRunner(), sleep_fn=lambda _: None)
+
+    osv = _FakeOsvClient(
+        {
+            # Global Critical 9.8 RCE on LAN-only Grafana -> downgraded to Homelab HIGH
+            "github.com/grafana/grafana": [
+                {
+                    "id": "GO-2026-5555",
+                    "aliases": ["CVE-2026-55555"],
+                    "summary": "Grafana remote code execution",
+                    "severity": [
+                        {"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}
+                    ],
+                }
+            ]
+        }
+    )
+    kev = _FakeKevClient(
+        [
+            # Local Linux Kernel BPF KEV -> downgraded to Homelab LOW
+            {
+                "cveID": "CVE-2026-52910",
+                "vendorProject": "Linux",
+                "product": "Kernel",
+                "vulnerabilityName": "Linux Kernel BPF Reuseport Race Condition Vulnerability",
+                "dateAdded": "2026-12-09",
+            },
+            # Remote Auth Bypass on LoadBalancer-exposed NPM -> Homelab CRITICAL!
+            {
+                "cveID": "CVE-2026-66666",
+                "vendorProject": "NGINX Proxy Manager",
+                "product": "NGINX Proxy Manager",
+                "vulnerabilityName": "NGINX Proxy Manager Pre-Auth Remote Code Execution",
+                "dateAdded": "2026-12-13",
+            },
+        ]
+    )
+
+    auditor = CveWatchdogAuditor(
+        read_client=ReadOnlyProxmoxClient(api=api),
+        k3s_client=k3s_client,
+        osv_client=osv,
+        kev_client=kev,
+        seen_cves_file=seen_file,
+        now_fn=lambda: now,
+    )
+
+    # Default --min-severity critical: ONLY LoadBalancer-exposed NPM RCE alerts!
+    crit_report = auditor.audit(min_severity="critical", kev_window_days=30, record_seen=False)
+    assert [f.cve_id for f in crit_report.cve_findings] == ["CVE-2026-66666"]
+    assert crit_report.cve_findings[0].homelab_risk == "critical"
+    assert crit_report.cve_findings[0].exposure == "internet_exposed"
+    assert crit_report.cve_findings[0].attack_vector == "network"
+    assert crit_report.downgraded_count == 2  # Grafana (high) + Linux Kernel BPF (low)
+
+    # With --min-severity low: all 3 are inspectable with accurate homelab risk ratings
+    low_report = auditor.audit(min_severity="low", kev_window_days=30, record_seen=False)
+    by_id = {f.cve_id: f for f in low_report.cve_findings}
+    assert by_id["CVE-2026-66666"].homelab_risk == "critical"
+    assert by_id["CVE-2026-55555"].homelab_risk == "high"
+    assert by_id["CVE-2026-55555"].exposure == "lan_internal"
+    assert by_id["CVE-2026-52910"].homelab_risk == "low"
+    assert by_id["CVE-2026-52910"].attack_vector == "local"
+
+    # Operator override: marking 'grafana' as internet-exposed promotes CVE-2026-55555 to CRITICAL
+    override_auditor = CveWatchdogAuditor(
+        read_client=ReadOnlyProxmoxClient(api=api),
+        k3s_client=k3s_client,
+        osv_client=osv,
+        kev_client=kev,
+        seen_cves_file=seen_file,
+        internet_exposed_overrides=["grafana"],
+        lan_only_overrides=["npm"],
+        now_fn=lambda: now,
+    )
+    override_report = override_auditor.audit(min_severity="critical", kev_window_days=30)
+    assert [f.cve_id for f in override_report.cve_findings] == ["CVE-2026-55555"]
+    assert override_report.cve_findings[0].exposure == "internet_exposed"

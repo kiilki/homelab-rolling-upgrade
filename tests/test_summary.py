@@ -520,6 +520,10 @@ def test_summarize_cve_audit_alert_and_clean() -> None:
                 severity="critical",
                 cvss_score=9.8,
                 in_cisa_kev=True,
+                attack_vector="network",
+                exposure="lan_core_infra",
+                homelab_risk="critical",
+                homelab_risk_reason="Network-reachable CISA KEV on core cluster infrastructure.",
                 component="metallb-system/controller",
                 layer="k8s_workload",
                 installed_version="v0.15.3",
@@ -537,7 +541,8 @@ def test_summarize_cve_audit_alert_and_clean() -> None:
     assert summary.scope == "cve_audit"
     assert summary.action_required is True
     assert summary.updates_pending is True
-    assert "SECURITY ALERT: 1 New Critical CVE(s) (1 CISA KEV)" in summary.notification_subject
+    assert "SECURITY ALERT: 1 New Homelab-Critical CVE(s) (1 CISA KEV)" in summary.notification_subject
+    assert "HOMELAB CRITICAL" in summary.fallback_body
     assert summary.ai_upgrade_prompt == "Emergency triage prompt for CVE-2026-90001"
     assert "Copy-Paste AI Remediation Prompt" in summary.fallback_body
 

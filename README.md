@@ -369,17 +369,20 @@ $CLI summarize --input ~/weekly-supervisor.json
 
 ### 9. Critical CVE & CISA KEV Security Watchdog (`audit-cves`)
 
-Dynamically build an SBOM of your running Proxmox VE, K3s, and Kubernetes workload stack and poll **OSV.dev** (exact version-range checks) + **CISA KEV** (actively exploited vulnerabilities added in the last 30 days) with zero API keys:
+Dynamically build an SBOM of your running Proxmox VE, K3s, and Kubernetes workload stack, detect exposure dynamically (including Kubernetes `LoadBalancer` / `Ingress` services), and poll **OSV.dev** + **CISA KEV** using **homelab-adjusted SSVC criticality** (zero API keys):
+
+- **Homelab Criticality vs. Global Severity:** Alerts default to `--min-severity critical` on **homelab risk** (network-reachable Critical/KEV flaws on internet-exposed services or core cluster infrastructure). Local-only kernel privilege escalations on a private single-owner homelab are automatically downgraded to `low` so routine weekly rolling upgrades handle them without waking you up.
+- Optional `.env` exposure overrides: `CLUSTER_UPGRADER_CVE_INTERNET_EXPOSED` and `CLUSTER_UPGRADER_CVE_LAN_ONLY` (comma-separated component names/substrings).
 
 ```bash
-# Read-only check for Critical or CISA KEV vulnerabilities matching your live stack
+# Read-only check for Homelab-Critical vulnerabilities matching your live stack
 $CLI audit-cves --env-file "$ENV_FILE"
 
-# Also include HIGH severity CVEs (or print only the AI emergency remediation prompt)
-$CLI audit-cves --min-severity high --env-file "$ENV_FILE"
+# Inspect downgraded local/LAN-only matches (or print only the AI remediation prompt)
+$CLI audit-cves --min-severity low --env-file "$ENV_FILE"
 $CLI audit-cves --prompt-only --env-file "$ENV_FILE"
 
-# Deduplicated daily check (used by n8n to alert once per new CVE)
+# Deduplicated daily check (used by n8n to alert once per new Homelab-Critical CVE)
 $CLI audit-cves --min-severity critical --record-seen --json --env-file "$ENV_FILE" | tee ~/cve-audit.json
 $CLI summarize --input ~/cve-audit.json
 ```

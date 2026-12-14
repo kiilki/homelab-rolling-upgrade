@@ -884,16 +884,21 @@ def summarize_weekly_supervisor(report: WeeklySupervisorReport) -> CompactUpgrad
 def summarize_cve_audit(report: CveAuditReport) -> CompactUpgradeSummary:
     """Build a ``CompactUpgradeSummary`` from a read-only ``CveAuditReport``."""
     compact_items: list[CompactNodeSummary] = []
+    downgraded_note = (
+        f", {report.downgraded_count} downgraded for homelab"
+        if report.downgraded_count
+        else ""
+    )
     body_lines = [
-        f"CVE Security Watchdog (min_severity={report.min_severity.upper()}, "
+        f"CVE Security Watchdog (min_homelab_risk={report.min_severity.upper()}, "
         f"kev_window={report.kev_window_days}d): "
-        f"{report.new_count} new match(es), {report.already_seen_count} previously seen",
+        f"{report.new_count} new match(es), {report.already_seen_count} previously seen{downgraded_note}",
         f"Homelab components scanned: {report.components_scanned}",
     ]
 
     if report.cve_findings:
         body_lines.append("")
-        body_lines.append("Matched Vulnerabilities:")
+        body_lines.append("Matched Vulnerabilities (ranked by Homelab Criticality):")
         for item in report.cve_findings:
             kev = " [CISA KEV]" if item.in_cisa_kev else ""
             score = f" CVSS {item.cvss_score:.1f}" if item.cvss_score is not None else ""
@@ -905,19 +910,24 @@ def summarize_cve_audit(report: CveAuditReport) -> CompactUpgradeSummary:
             compact_items.append(
                 CompactNodeSummary(
                     node=f"{item.cve_id} ({item.component})",
-                    status=item.severity,
+                    status=item.homelab_risk,
                     pve_version_change=f"{ver}{kev}",
                     error_message=item.summary,
                 )
             )
             body_lines.append(
-                f"  - [{item.severity.upper()}{score}{kev}] {item.cve_id} on "
+                f"  - [HOMELAB {item.homelab_risk.upper()} | Global: {item.severity.upper()}{score}{kev} | "
+                f"{item.attack_vector}/{item.exposure}] {item.cve_id} on "
                 f"{item.component} ({item.layer}, {ver}): {item.summary}"
             )
+            if item.homelab_risk_reason:
+                body_lines.append(f"      Homelab impact: {item.homelab_risk_reason}")
             body_lines.append(f"      -> {item.remediation_hint}")
     else:
         body_lines.append("")
-        body_lines.append("No new Critical or CISA KEV vulnerabilities matched your live homelab stack.")
+        body_lines.append(
+            f"No new homelab-{report.min_severity} vulnerabilities matched your live stack."
+        )
 
     if report.feed_warnings:
         body_lines.append("")
@@ -934,10 +944,10 @@ def summarize_cve_audit(report: CveAuditReport) -> CompactUpgradeSummary:
     if has_new:
         kev_note = f" ({report.kev_match_count} CISA KEV)" if report.kev_match_count else ""
         subject = (
-            f"[cluster-upgrader] SECURITY ALERT: {report.new_count} New Critical CVE(s){kev_note}"
+            f"[cluster-upgrader] SECURITY ALERT: {report.new_count} New Homelab-Critical CVE(s){kev_note}"
         )
     else:
-        subject = "[cluster-upgrader] CVE Watchdog: No new Critical/KEV vulnerabilities"
+        subject = "[cluster-upgrader] CVE Watchdog: No new Homelab-Critical vulnerabilities"
 
     return CompactUpgradeSummary(
         timestamp=report.timestamp,
