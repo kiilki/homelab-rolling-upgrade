@@ -242,6 +242,31 @@ Every workflow imports as **`active: false`** (requiring explicit activation aft
 3. **Bounded, Deterministic-Safe Ollama Calls:** Every Ollama `/api/chat` node sets `continueOnFail: true`, `timeout: 120000` (accommodating cold VRAM model loads), `num_ctx: 2048`, `num_predict: 500`, and `temperature: 0.2`. For read-only advisor/supervisor workflows, Ollama receives clean plain-text scorecard summaries rather than overloaded node schemas, and copy-paste AI prompts are appended **verbatim** by deterministic JavaScript so the LLM can never alter or hallucinate inside them.
 4. **Guaranteed Out-of-Band Delivery:** If Ollama is offline, n8n seamlessly falls back to the CLI's deterministic `fallback_body`. **Email (SMTP)** and **Home Assistant** run in parallel with `continueOnFail: true` on Home Assistant—guaranteeing Email delivery even if both the Ollama host and the Home Assistant host are unreachable simultaneously.
 
+### 5.3 Live n8n Control Plane & Notification Experience
+
+#### Published 8-Workflow Suite
+All eight workflows are version-controlled under `n8n/workflows/`, imported inactive by default (`active: false`), tagged by infrastructure layer (`homelab`, `cluster-upgrader`, `lxc`, `vm`, `k3s`, `k8s-advisor`, `supervisor`, `security`), and published independently on the external n8n host:
+
+![Published n8n workflows dashboard showing all eight active cluster-upgrader schedules](images/n8n-workflows-dashboard.jpg)
+
+#### Visual Pipeline Layout & Fault-Tolerant Fan-Out
+Each workflow follows the same compact two-row canvas pattern—triggering on schedule or manually, archiving raw JSON while piping compact JSON through `cluster-upgrader summarize`, suppressing silent no-op runs, calling local GPU Ollama with retries and fallback protection, and fanning out in parallel across notification channels:
+
+![n8n workflow canvas for serial K3s Kubernetes patch upgrades showing fallback-safe Ollama triage and parallel notification fan-out](images/n8n-k3s-workflow-canvas.jpg)
+
+#### Notification Channels, Escalation Tiers & Sample Output
+Notifications are intentionally layered to prevent alert fatigue while guaranteeing visibility when human action is required:
+
+| Channel | When It Fires | Purpose & Resilience |
+| :--- | :--- | :--- |
+| **Email (SMTP)** | Any applied upgrade, dry-run pending update, advisor/CVE alert, failure, or Sunday supervisor heartbeat | Primary durable audit trail containing the Ollama executive brief, deterministic node/package breakdown, and any verbatim copy-paste AI remediation/upgrade prompt. Runs independently of Home Assistant (`continueOnFail: true` on HA). |
+| **Home Assistant Mobile Push** | Applied upgrades, dry-run pending updates, K8s advisor/CVE alerts, supervisor `warn`/`critical`, and any failure | Short, scannable mobile summary directing the operator to email only when deeper details or prompts are needed. |
+| **Home Assistant Persistent Alert** | Strictly `action_required == true` (upgrade halts, supervisor `critical` drift/leftover `noout`, or new Homelab-Critical CVEs) | Pins a dismissible notification card on the Home Assistant dashboard (`cluster_upgrader_*` notification IDs) so high-priority incidents cannot be missed in a busy inbox. |
+
+For every qualifying run, local GPU Ollama formats the deterministic `CompactUpgradeSummary` into three concise, scannable sections (**Outcome**, **Node Summary**, and **Operator Action**), while `cluster-upgrader`'s deterministic fallback body guarantees the exact same structured facts are delivered even if the GPU host is offline:
+
+![Sample n8n and Ollama email notification summarizing Outcome, Node Summary, and Operator Action](images/n8n-email-notification-sample.png)
+
 ---
 
 ## 6. Failure Modes & Human Recovery Model
@@ -273,5 +298,5 @@ Per Invariant 8, `cluster-upgrader` never performs blind automated rollbacks. In
 
 ### 7.2 Mocked Test Suite & Deployment Hygiene
 
-- **162 Automated `pytest` Tests:** Every module, CLI subcommand, safety invariant, error-halt path, multi-arch OCI check, weekly drift check, and n8n workflow JSON structure/security guard is verified offline using stateful mocks and RFC 5737 documentation IPs (`198.51.100.x`) before any code touches live hardware.
+- **170 Automated `pytest` Tests:** Every module, CLI subcommand, safety invariant, error-halt path, multi-arch OCI check, weekly drift check, SSVC homelab CVE criticality rule, and n8n workflow JSON structure/security guard is verified offline using stateful mocks and RFC 5737 documentation IPs (`198.51.100.x`) before any code touches live hardware.
 - **Deliberate Deployment:** The external Linux host never auto-pulls `main` inside scheduled jobs. Tested updates are deployed explicitly via `git pull --ff-only origin main && .venv/bin/pip install .`, followed by a zero-mutation `--dry-run` verification before activating schedules.
