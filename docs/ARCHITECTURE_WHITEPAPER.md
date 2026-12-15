@@ -64,7 +64,67 @@ flowchart LR
     N8N -.->|"continueOnFail HTTP"| HA
 ```
 
-### 2.2 Python Execution Plane Module Map
+### 2.2 Target Homelab Architecture Stack
+
+While Section 2.1 illustrates how the external control plane communicates with the cluster, the diagram below shows the **full target homelab stack** managed by `cluster-upgrader`—from bare-metal hypervisors and Ceph storage up through LXC infrastructure, QEMU VMs, K3s Kubernetes add-ons, and containerized applications, along with which automation policy governs each tier:
+
+```mermaid
+flowchart TB
+    subgraph L4["Layer 4: Kubernetes Applications & Ingress (Read-Only Advisory + Daily CVE Watchdog)"]
+        NPM["Ingress / Reverse Proxy<br/>NGINX Proxy Manager (LoadBalancer VIP)"]
+        ENERGY["Energy & Smart Home Stack<br/>Home Assistant · EMHASS · Grafana · InfluxDB · Optimizer"]
+        PORT["Cluster UI<br/>Portainer CE + Agent"]
+        NPM --> ENERGY
+    end
+
+    subgraph L3["Layer 3: K3s Kubernetes Platform & Add-Ons (Fri 03:00 Patches · Sat 19:00 Advisor)"]
+        K3S_CP["K3s Control Plane + Embedded Etcd<br/>(k8s-node-1 · SHA256 Binary + Etcd Snapshot)"]
+        K3S_W["K3s Worker Nodes<br/>(k8s-node-2, k8s-node-3 · Drain/Ready/Uncordon)"]
+        ADDONS["Core K8s Add-Ons (Advisor-Guided)<br/>Ceph-CSI RBD (Helm) · MetalLB L2 (Manifest)"]
+        K3S_CP --- K3S_W
+        K3S_W --- ADDONS
+    end
+
+    subgraph L2["Layer 2: Virtual Machines & LXC Infrastructure (Tue 03:00 LXCs · Thu 03:00 Opt-In VMs)"]
+        LXC_NET["Redundant Infrastructure LXCs (Cross-Node Pairs)<br/>Tailscale VPN (x2) · AdGuard Home DNS (x2)"]
+        LXC_OPS["Operations & Backup LXCs<br/>Proxmox Backup Server (PBS) · Prometheus"]
+        VM_K3S["K3s Linux VMs (auto-upgrade)<br/>Live-Migratable Across Same-Vendor Hosts"]
+        VM_GPU["GPU AI VM (auto-upgrade · hostpci)<br/>Ollama Inference (Shutdown/Restore · Verified Last)"]
+        VM_EXCL["Appliances & Desktops (Untagged · OS Excluded)<br/>HAOS (USB) · Workstation VM (hostpci + USB)"]
+    end
+
+    subgraph L1["Layer 1: Hyperconverged Proxmox VE + Ceph Foundation (Sat 18:00 Dry-Run · Sun 03:00 Live)"]
+        PVE_AMD["AMD Compute Hosts<br/>pve1 · pve02 · pve4 (Debian 13 / PVE 9.x)"]
+        PVE_CALC["GPU Compute Host<br/>pve-calc (PCIe GPU Passthrough · Upgraded Last)"]
+        PVE_STOR["Intel Storage & Backup Host<br/>pve-storage (PBS + Monitoring)"]
+        CEPH_POOL[("Shared Ceph RBD Distributed Storage<br/>Quorum · HEALTH_OK · 100% Clean PGs · noout Gate")]
+        PVE_AMD --- CEPH_POOL
+        PVE_CALC --- CEPH_POOL
+        PVE_STOR --- CEPH_POOL
+    end
+
+    L4 --> L3
+    K3S_CP --> VM_K3S
+    K3S_W --> VM_K3S
+    ADDONS -.->|"Dynamic RBD Volumes"| CEPH_POOL
+    VM_K3S --> PVE_AMD
+    VM_GPU --> PVE_CALC
+    LXC_NET --> PVE_AMD
+    LXC_OPS --> PVE_STOR
+    VM_EXCL --> PVE_AMD
+```
+
+#### Target Stack Responsibility & Automation Matrix
+
+| Stack Layer | Target Components | Live Migration / Disruption Handling | Governing CLI & Cadence |
+| :--- | :--- | :--- | :--- |
+| **Layer 1: Hypervisor & Storage** | 5 Proxmox VE nodes (AMD compute, GPU compute, Intel storage) + shared Ceph RBD cluster | Serial 1 node at a time; sets Ceph `noout`; live-migrates eligible VMs to same-vendor hosts; shuts down passthrough/LXC guests and restores only previously running ones | `upgrade-cluster` (Sat 18:00 dry-run, Sun 03:00 live) |
+| **Layer 2a: Infrastructure LXCs** | Redundant Tailscale VPN & AdGuard DNS pairs, PBS, Prometheus | Serial by `(node, vmid)` so redundant pairs on peer nodes stay online; restarts only if `/var/run/reboot-required` exists | `upgrade-lxcs` (Tue 03:00 live) |
+| **Layer 2b: Linux QEMU VMs** | Opt-in `auto-upgrade` VMs (K3s nodes, Ollama GPU VM); untagged appliances/desktops skipped | K3s workers → control-plane → standard → GPU VM last; drains/uncordons K3s on reboot; verifies `nvidia-smi`, `nvidia_uvm`, and `ollama.service` | `upgrade-vms` (Thu 03:00 live) |
+| **Layer 3a: K3s Platform** | K3s control-plane (`etcd`) + agent nodes | Control-plane first with `etcd-snapshot`, then workers; SHA256-verified direct binary swap (patch-only) + `kubeletVersion` readiness check | `upgrade-k3s` (Fri 03:00 live) |
+| **Layer 3b & 4: K8s Add-Ons & Apps** | Ceph-CSI, MetalLB, NGINX Proxy Manager, Home Assistant, EMHASS, Grafana, InfluxDB, Portainer | **Never blindly auto-mutated** (protects CRDs & stateful schemas); audited read-only for OCI digests, semver tags, and SSVC homelab-critical CVEs | `audit-k8s` (Sat 19:00), `audit-cves` (Daily 08:00), `weekly-digest` (Sun 18:00) |
+
+### 2.3 Python Execution Plane Module Map
 
 The codebase separates read-only discovery, state-changing mutations, transport wrappers, layer-specific orchestrators, and presentation/compaction into cohesive, unit-testable modules under `src/cluster_upgrader/`:
 
@@ -87,7 +147,7 @@ The codebase separates read-only discovery, state-changing mutations, transport 
 | `summary.py` | Deterministic JSON compaction and fallback plain-text renderer for Ollama and n8n notifications (`summarize`). | None |
 | `cli.py` | Typer CLI entrypoint enforcing uniform `--dry-run`, `--json`, `-v`/`--verbose`, `--env-file`, and `0`/`1`/`2` exit codes. | Dispatches |
 
-### 2.3 Least-Privilege Security Boundaries
+### 2.4 Least-Privilege Security Boundaries
 
 - **Zero Secrets in Git:** All tokens, host IPs, SSH keys, kubeconfigs, and notification credentials live exclusively in `chmod 600` local files (`~/.config/cluster-upgrader/proxmox.env`, `n8n.env`, `k3s.yaml`, `~/.ssh/cluster_upgrader_ed25519`). Automated pytest tests scan `n8n/` to fail CI if any private RFC 1918 IP leaks into workflow JSONs.
 - **Scoped Proxmox API Token:** Uses Proxmox Privilege Separation with a custom `RollingUpgrader` role (`Sys.Audit,Sys.Modify,Sys.PowerMgmt,VM.Audit,VM.Migrate,VM.PowerMgmt,Datastore.Audit`)—no storage deletion, no user/ACL modification, no VM destruction.
@@ -116,7 +176,7 @@ Every execution layer is governed by nine hard invariants enforced directly in c
 
 ## 4. Layered Upgrade Architecture & Implementation
 
-Rather than monolithic scripts, `cluster-upgrader` isolates infrastructure concerns into **four independent serial execution layers** plus **two read-only intelligence layers**.
+Rather than monolithic scripts, `cluster-upgrader` isolates infrastructure concerns into **four independent serial execution layers** plus **three read-only intelligence layers**.
 
 ### 4.1 Layer 1: Proxmox VE Hosts + Ceph (`upgrade-node`, `upgrade-cluster`)
 
