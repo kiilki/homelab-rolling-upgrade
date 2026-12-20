@@ -218,3 +218,62 @@ def test_proxmox_settings_candidate_hosts_and_failover() -> None:
     unchanged = client.switch_api_host_avoiding({"198.51.100.11", "198.51.100.12"})
     assert unchanged == "198.51.100.12"
     assert client.last_failover_error is not None
+
+
+def test_mutator_set_ceph_noout_retries_transient_mon_timeout_and_fails_fast_on_403() -> None:
+    api = build_writable_mock_proxmox_api()
+    orig_write = api._dispatch_write
+    transient_failures_left = 2
+
+    def _flaky_noout(method: str, path: tuple[str, ...], params: dict):
+        nonlocal transient_failures_left
+        if path == ("cluster", "ceph", "flags", "noout") and transient_failures_left > 0:
+            transient_failures_left -= 1
+            raise RuntimeError("500 Internal Server Error: got timeout")
+        return orig_write(method, path, params)
+
+    api._dispatch_write = _flaky_noout  # type: ignore[method-assign]
+    sleeps: list[float] = []
+    mutator = ProxmoxMutator(
+        read_client=ReadOnlyProxmoxClient(api=api),
+        sleep_fn=sleeps.append,
+    )
+
+    res = mutator.set_ceph_noout(False, dry_run=False, max_attempts=6, retry_delay=5.0)
+    assert res["enabled"] is False
+    assert res["attempts"] == 3
+    assert sleeps == [5.0, 5.0]
+
+    # Auth errors (403) must fail fast without retrying
+    def _forbidden_noout(method: str, path: tuple[str, ...], params: dict):
+        if path == ("cluster", "ceph", "flags", "noout"):
+            raise RuntimeError("403 Forbidden: Permission check failed")
+        return orig_write(method, path, params)
+
+    api._dispatch_write = _forbidden_noout  # type: ignore[method-assign]
+    sleeps.clear()
+    with pytest.raises(ProxmoxMutationError, match="403 Forbidden"):
+        mutator.set_ceph_noout(False, dry_run=False, max_attempts=6, retry_delay=5.0)
+    assert sleeps == []
+
+
+def test_mutator_wait_for_task_tolerates_brief_poll_blip() -> None:
+    api = build_writable_mock_proxmox_api()
+    read_client = ReadOnlyProxmoxClient(api=api)
+    orig_get_task_status = read_client.get_task_status
+    blips_left = 2
+
+    def _flaky_task_status(node: str, upid: str):
+        nonlocal blips_left
+        if blips_left > 0:
+            blips_left -= 1
+            from cluster_upgrader.proxmox_client import ProxmoxClientError
+
+            raise ProxmoxClientError("temporary 502 proxy error")
+        return orig_get_task_status(node, upid)
+
+    read_client.get_task_status = _flaky_task_status  # type: ignore[method-assign]
+    mutator = ProxmoxMutator(read_client=read_client, sleep_fn=lambda _: None)
+
+    upid = mutator.migrate_qemu_guest("pve1", 101, "pve-calc", online=True, dry_run=False)
+    assert upid.startswith("UPID:pve1:")

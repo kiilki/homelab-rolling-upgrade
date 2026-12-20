@@ -89,16 +89,26 @@ class ProxmoxMutator:
         *,
         timeout_seconds: int = 600,
         poll_interval: float = 5.0,
+        max_consecutive_poll_errors: int = 3,
     ) -> TaskStatusInfo:
         """Poll a Proxmox task UPID until completion and assert exitstatus == OK."""
         deadline = self._monotonic() + timeout_seconds
+        consecutive_errors = 0
         while True:
             try:
                 status = self._read_client.get_task_status(node, upid)
+                consecutive_errors = 0
             except ProxmoxClientError as exc:
-                raise ProxmoxMutationError(
-                    f"Failed polling Proxmox task {upid} on {node}: {exc}"
-                ) from exc
+                consecutive_errors += 1
+                if (
+                    consecutive_errors >= max_consecutive_poll_errors
+                    or self._monotonic() >= deadline
+                ):
+                    raise ProxmoxMutationError(
+                        f"Failed polling Proxmox task {upid} on {node}: {exc}"
+                    ) from exc
+                self._sleep(poll_interval)
+                continue
 
             if status.is_complete:
                 if status.succeeded:
@@ -171,18 +181,50 @@ class ProxmoxMutator:
         excerpt = error_lines[-5:] if error_lines else lines[-5:]
         return " ; ".join(excerpt)
 
-    def set_ceph_noout(self, enabled: bool, *, dry_run: bool = True) -> dict[str, Any]:
-        """Set or unset Ceph ``noout`` flag via PUT /cluster/ceph/flags/noout."""
+    def set_ceph_noout(
+        self,
+        enabled: bool,
+        *,
+        dry_run: bool = True,
+        max_attempts: int = 6,
+        retry_delay: float = 10.0,
+    ) -> dict[str, Any]:
+        """Set or unset Ceph ``noout`` flag via PUT /cluster/ceph/flags/noout.
+
+        Retries transient Ceph monitor election / API timeout errors (e.g.
+        ``500 Internal Server Error: got timeout`` right after a Ceph MON host
+        reboots) since setting/unsetting ``noout`` is idempotent.
+        """
         if dry_run:
             return {"flag": "noout", "enabled": enabled, "dry_run": True}
 
-        try:
-            self._api.cluster.ceph.flags("noout").put(value=1 if enabled else 0)
-        except Exception as exc:
-            action = "set" if enabled else "unset"
-            raise ProxmoxMutationError(f"Failed to {action} Ceph noout flag: {exc}") from exc
+        action = "set" if enabled else "unset"
+        attempts = max(1, max_attempts)
+        last_exc: Exception | None = None
 
-        return {"flag": "noout", "enabled": enabled, "dry_run": False}
+        for attempt in range(1, attempts + 1):
+            try:
+                self._api.cluster.ceph.flags("noout").put(value=1 if enabled else 0)
+                return {
+                    "flag": "noout",
+                    "enabled": enabled,
+                    "dry_run": False,
+                    "attempts": attempt,
+                }
+            except Exception as exc:
+                last_exc = exc
+                lowered = str(exc).lower()
+                is_auth_error = any(
+                    tok in lowered
+                    for tok in ("401", "403", "permission", "unauthorized", "forbidden")
+                )
+                if is_auth_error or attempt >= attempts:
+                    break
+                self._sleep(retry_delay)
+
+        raise ProxmoxMutationError(
+            f"Failed to {action} Ceph noout flag after {attempts} attempt(s): {last_exc}"
+        ) from last_exc
 
     def migrate_qemu_guest(
         self,
