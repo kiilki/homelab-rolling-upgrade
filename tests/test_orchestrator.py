@@ -333,3 +333,36 @@ def test_upgrade_cluster_blocks_on_degraded_ceph(tmp_path: Path) -> None:
     assert report.halted_on_node == "pve1"
     assert len(report.node_reports) == 1
     assert api.recorded_writes == []
+
+
+def test_wait_for_proxmox_node_online_waits_for_pvedaemon_after_595_refused(tmp_path: Path) -> None:
+    """After reboot, Corosync marks node online before pvedaemon answers proxied API calls."""
+    api = build_writable_mock_proxmox_api()
+    read_client = ReadOnlyProxmoxClient(api=api)
+    orig_check = read_client.check_node_api_ready
+    sleeps: list[float] = []
+
+    def _flaky_pvedaemon(node_name: str) -> str:
+        # Simulate pvedaemon still starting up during the first 2 poll cycles
+        if node_name == "pve1" and len(sleeps) < 2:
+            from cluster_upgrader.proxmox_client import ProxmoxClientError
+
+            raise ProxmoxClientError(
+                "Proxmox API GET failed: 595 Errors during connection establishment, "
+                "proxy handshake: Connection refused"
+            )
+        return orig_check(node_name)
+
+    read_client.check_node_api_ready = _flaky_pvedaemon  # type: ignore[method-assign]
+    orchestrator = RollingUpgradeOrchestrator(
+        read_client=read_client,
+        mutator=ProxmoxMutator(read_client=read_client, sleep_fn=lambda _: None),
+        ssh_executor=SshHostExecutor(runner=FakeSshRunner(), sleep_fn=lambda _: None),
+        k3s_client=None,
+        snapshot_dir=tmp_path,
+        sleep_fn=sleeps.append,
+        poll_interval=2.0,
+    )
+
+    orchestrator._wait_for_proxmox_node_online("pve1")
+    assert sleeps == [2.0, 2.0]

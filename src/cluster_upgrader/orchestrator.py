@@ -77,7 +77,7 @@ class RollingUpgradeOrchestrator:
             self._progress_callback(f"[{stamp}] {message}")
 
     def _wait_for_proxmox_node_online(self, node_name: str) -> None:
-        """Poll Proxmox API until ``node_name`` is online and cluster is quorate."""
+        """Poll Proxmox API until ``node_name`` is online, quorate, and ``pvedaemon`` responds."""
         deadline = self._monotonic() + self._post_reboot_node_timeout
         last_reason = "not yet checked"
         while True:
@@ -86,6 +86,9 @@ class RollingUpgradeOrchestrator:
                 nodes = self._read_client.get_nodes()
                 target = next((n for n in nodes if n.name == node_name), None)
                 if quorum.quorate and target is not None and target.is_online:
+                    # Corosync marks a node online before pvedaemon accepts proxied requests
+                    # (which otherwise raises HTTP 595 Connection refused on guest start).
+                    self._read_client.check_node_api_ready(node_name)
                     return
                 if not quorum.quorate:
                     last_reason = "cluster not quorate"

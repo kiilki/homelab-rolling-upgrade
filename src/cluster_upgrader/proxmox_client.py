@@ -206,17 +206,21 @@ class ReadOnlyProxmoxClient:
             total_nodes=total_nodes,
         )
 
+    def check_node_api_ready(self, node_name: str) -> str:
+        """Verify ``pvedaemon`` on ``node_name`` answers proxied GET /nodes/{node}/version."""
+        payload = self._get(self._api.nodes(node_name).version)
+        if not isinstance(payload, dict) or not payload.get("version"):
+            raise ProxmoxClientError(
+                f"Unexpected /nodes/{node_name}/version payload: {payload!r}"
+            )
+        return str(payload["version"])
+
     def _get_node_pve_version(self, node_name: str) -> str | None:
         """Best-effort GET /nodes/{node}/version lookup for an online node."""
         try:
-            payload = self._get(self._api.nodes(node_name).version)
+            return self.check_node_api_ready(node_name)
         except ProxmoxClientError:
             return None
-        if isinstance(payload, dict):
-            version = payload.get("version")
-            if version:
-                return str(version)
-        return None
 
     def _get_node_cpu_info(self, node_name: str) -> tuple[str | None, str | None]:
         """Best-effort GET /nodes/{node}/status lookup for CPU model and vendor."""
